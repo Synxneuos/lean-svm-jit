@@ -37,6 +37,8 @@ pub mod sbpf;
 pub mod sbpf_jit;
 pub mod sealevel;
 pub mod syscalls;
+#[cfg(feature = "litesvm-compat")]
+mod transaction;
 pub mod x64;
 
 pub use jit::{ExitCode, JitMode, JitProgram, TxWorkspace, TxWorkspaceConfig};

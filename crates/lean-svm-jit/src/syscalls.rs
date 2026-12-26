@@ -169,6 +169,7 @@ pub struct SyscallHashes {
     pub sol_set_return_data: u32,
     pub sol_get_return_data: u32,
     pub sol_get_stack_height: u32,
+    pub sol_get_epoch_stake: u32,
     pub sol_remaining_cu: u32,
     pub sol_alloc_free: u32,
     pub sol_invoke_signed_c: u32,
@@ -213,6 +214,7 @@ impl SyscallHashes {
             sol_set_return_data: murmur3_32(b"sol_set_return_data"),
             sol_get_return_data: murmur3_32(b"sol_get_return_data"),
             sol_get_stack_height: murmur3_32(b"sol_get_stack_height"),
+            sol_get_epoch_stake: murmur3_32(b"sol_get_epoch_stake"),
             sol_remaining_cu: murmur3_32(b"sol_remaining_compute_units"),
             sol_alloc_free: murmur3_32(b"sol_alloc_free_"),
             sol_invoke_signed_c: murmur3_32(b"sol_invoke_signed_c"),
@@ -256,6 +258,7 @@ impl SyscallHashes {
             || hash == self.sol_set_return_data
             || hash == self.sol_get_return_data
             || hash == self.sol_get_stack_height
+            || hash == self.sol_get_epoch_stake
             || hash == self.sol_remaining_cu
             || hash == self.sol_alloc_free
             || hash == self.sol_invoke_signed_c
@@ -1411,6 +1414,20 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         ctx.regs[0] = state.stack_height as u64;
+        return 0;
+    }
+
+    if hash == h.sol_get_epoch_stake {
+        // SIMD-0133. The engine holds no stake, so the cluster total and every vote account are 0.
+        // A vote address costs `syscall_base (100) + 32 / cpi_bytes_per_unit (0) + mem_op_base (10)`.
+        if !consume_cu(ctx, if r1 == 0 { 100 } else { 110 }) {
+            return 1;
+        }
+        if r1 != 0 && translate_guest_slice(&ctx.regions, r1, 32, false).is_none() {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        }
+        ctx.regs[0] = 0;
         return 0;
     }
 

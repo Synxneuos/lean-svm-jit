@@ -80,6 +80,22 @@ fn align_up(x: usize, align: usize) -> usize {
     (x + align - 1) & !(align - 1)
 }
 
+/// Zero bytes between the program id and the SIMD-0449 account pointer array.
+#[inline]
+fn pointer_padding(end_of_program_id: usize) -> usize {
+    align_up(end_of_program_id, 8) - end_of_program_id
+}
+
+/// Guest address of each account's record; a duplicate points at its first occurrence
+/// (SIMD-0449, `direct_account_pointers_in_program_input`, active on mainnet).
+fn account_record_vaddrs(metas: &[SerializedAccountMeta]) -> impl Iterator<Item = u64> + '_ {
+    // A record starts 40 bytes before its owner: marker, three flags, 4 padding, key.
+    metas.iter().map(move |m| {
+        let first = &metas[m.duplicate_of.unwrap_or(m.original_index)];
+        MM_INPUT_START + (first.owner_off - 40) as u64
+    })
+}
+
 /// Serialize accounts, instruction data, and `program_id` into Solana's exact BPF input ABI.
 pub fn serialize_parameters(
     program_id: &[u8; 32],
@@ -188,6 +204,10 @@ pub fn serialize_parameters_into(
     buf.extend_from_slice(ix_data);
     // Program ID (32 bytes)
     buf.extend_from_slice(program_id);
+    buf.resize(buf.len() + pointer_padding(buf.len()), 0);
+    for vaddr in account_record_vaddrs(&metas) {
+        buf.extend_from_slice(&vaddr.to_le_bytes());
+    }
 
     let used_len = buf.len();
     SerializedInput {
@@ -226,6 +246,7 @@ pub fn serialize_parameters_zeroed_buf(
         }
     }
     total += 8 + ix_data.len() + 32;
+    total += pointer_padding(total) + 8 * accounts.len();
     if buf.len() < total {
         buf.resize(total, 0);
     }
@@ -302,7 +323,12 @@ pub fn serialize_parameters_zeroed_buf(
     }
     let pid_off = ix_data_off + ix_data.len();
     buf[pid_off..pid_off + 32].copy_from_slice(program_id);
-    debug_assert_eq!(pid_off + 32, total);
+    let mut pointer_off = pid_off + 32 + pointer_padding(pid_off + 32);
+    for vaddr in account_record_vaddrs(&metas) {
+        buf[pointer_off..pointer_off + 8].copy_from_slice(&vaddr.to_le_bytes());
+        pointer_off += 8;
+    }
+    debug_assert_eq!(pointer_off, total);
 
     SerializedInput {
         buffer: buf,
