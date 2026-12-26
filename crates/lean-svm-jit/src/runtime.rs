@@ -89,6 +89,13 @@ pub enum ExecError {
     InsufficientFundsForFee,
     InsufficientFundsForRent { account_index: u8 },
     BlockhashNotFound,
+    SignatureFailure,
+    AlreadyProcessed,
+    SanitizeFailure,
+    AccountLoadedTwice,
+    DuplicateInstruction(u8),
+    InvalidProgramForExecution,
+    InvalidLoadedAccountsDataSizeLimit,
     HardwareTrap(crate::x64::HardwareTrap),
 }
 
@@ -1018,32 +1025,6 @@ impl SvmEngine {
         out
     }
 
-    /// Parse ComputeBudget instructions in a transaction to get its effective CU limit & heap size.
-    pub fn parse_compute_budget_ixs(&self, ixs: &[(&[u8; 32], &[u8])]) -> (u64, usize) {
-        let mut cu_limit = self.compute_budget;
-        let mut heap = self.heap_size;
-        for &(pid, data) in ixs {
-            if *pid == COMPUTE_BUDGET_PROGRAM_ID && !data.is_empty() {
-                match data[0] {
-                    // RequestHeapFrame (u32 LE)
-                    1 if data.len() >= 5 => {
-                        let req = u32::from_le_bytes(data[1..5].try_into().unwrap()) as usize;
-                        if req >= 32 * 1024 && req <= 256 * 1024 && req % 1024 == 0 {
-                            heap = req;
-                        }
-                    }
-                    // SetComputeUnitLimit (u32 LE)
-                    2 if data.len() >= 5 => {
-                        let req = u32::from_le_bytes(data[1..5].try_into().unwrap()) as u64;
-                        cu_limit = req.min(MAX_COMPUTE_BUDGET);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        (cu_limit, heap)
-    }
-
     pub fn add_program_from_file_raw(
         &mut self,
         program_id: [u8; 32],
@@ -1061,6 +1042,8 @@ impl SvmEngine {
 #[cfg(feature = "litesvm-compat")]
 pub mod compat {
     use super::*;
+    use crate::builtins::is_builtin_program;
+    use crate::transaction;
     use crate::builtins::SYSTEM_PROGRAM_ID;
     use solana_account::Account;
     use solana_address::Address;
@@ -1155,6 +1138,12 @@ pub mod compat {
     /// zero-dependency sBPF → x86-64 JIT compiler!
     pub struct LiteSVM {
         pub engine: SvmEngine,
+        sigverify: bool,
+        blockhash_check: bool,
+        /// Set by `with_compute_budget`; replaces every transaction's own limit, as in `litesvm`.
+        compute_unit_override: Option<u64>,
+        /// Signatures of the last transactions that executed, oldest first.
+        history: std::collections::VecDeque<[u8; 64]>,
     }
 
     impl Default for LiteSVM {
@@ -1167,7 +1156,23 @@ pub mod compat {
         pub fn new() -> Self {
             Self {
                 engine: SvmEngine::new(),
+                sigverify: true,
+                blockhash_check: true,
+                compute_unit_override: None,
+                history: Default::default(),
             }
+        }
+
+        /// Signature verification and the replay check (on by default, as in `litesvm`).
+        pub fn with_sigverify(mut self, sigverify: bool) -> Self {
+            self.sigverify = sigverify;
+            self
+        }
+
+        /// The recent-blockhash check (on by default, as in `litesvm`).
+        pub fn with_blockhash_check(mut self, check: bool) -> Self {
+            self.blockhash_check = check;
+            self
         }
 
         pub fn with_jit_mode(mut self, mode: JitMode) -> Self {
@@ -1177,6 +1182,7 @@ pub mod compat {
 
         pub fn with_compute_budget(mut self, max_cu: u64) -> Self {
             self.engine.compute_budget = max_cu;
+            self.compute_unit_override = Some(max_cu);
             self
         }
 
@@ -1277,18 +1283,26 @@ pub mod compat {
             tx: VersionedTransaction,
             commit: bool,
         ) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata> {
+            // Everything checked here fails without executing, so no fee is charged.
+            let rejected = |err| FailedTransactionMetadata {
+                err,
+                meta: TransactionMetadata::default(),
+            };
+            transaction::check_form(&tx).map_err(rejected)?;
+            if self.sigverify {
+                transaction::verify_signatures(&tx).map_err(rejected)?;
+            }
+            if self.blockhash_check {
+                transaction::check_blockhash(&tx, &self.engine).map_err(rejected)?;
+            }
             let msg = &tx.message;
             let keys: &[Address] = msg.static_account_keys();
-            let num_sigs = tx.signatures.len() as u64;
-            let fee = num_sigs.max(1) * DEFAULT_FEE_PER_SIG;
-
-            // Fee payer is account 0
-            if keys.is_empty() {
-                return Err(FailedTransactionMetadata {
-                    err: ExecError::RuntimeViolation("empty account keys"),
-                    meta: TransactionMetadata::default(),
-                });
+            let budget = transaction::compute_budget(&tx).map_err(rejected)?;
+            let signature = <[u8; 64]>::from(tx.signatures[0]);
+            if self.sigverify && self.history.contains(&signature) {
+                return Err(rejected(ExecError::AlreadyProcessed));
             }
+            let fee = transaction::fee(&tx, &budget);
             let payer_key = keys[0].to_bytes();
 
             // Snapshot accounts for atomic rollback on instruction error or simulation
@@ -1339,6 +1353,13 @@ pub mod compat {
                 });
             }
 
+            for ci in msg.instructions() {
+                let program = keys[ci.program_id_index as usize].to_bytes();
+                if !is_builtin_program(&program) && !self.engine.programs.contains_key(&program) {
+                    return Err(rejected(ExecError::InvalidProgramForExecution));
+                }
+            }
+
             // Snapshot pre-exec rent state for every account (fee payer post-fee, all others pre-tx),
             // matching Agave / LiteSVM `pre_rent_state_infos`.
             let pre_rent_states: Vec<RentStateInfo> = working
@@ -1355,19 +1376,24 @@ pub mod compat {
                 .collect();
 
             let compiled_ixs = msg.instructions();
-            let ix_slices: Vec<([u8; 32], &[u8])> = compiled_ixs
-                .iter()
-                .map(|ci| (keys[ci.program_id_index as usize].to_bytes(), ci.data.as_slice()))
-                .collect();
-            let ix_ref_slices: Vec<(&[u8; 32], &[u8])> =
-                ix_slices.iter().map(|(p, d)| (p, *d)).collect();
-            let (cu_budget, heap_size) = self.engine.parse_compute_budget_ixs(&ix_ref_slices);
+            let cu_budget = self
+                .compute_unit_override
+                .unwrap_or(budget.compute_unit_limit);
+            let heap_size = budget.heap_size.unwrap_or(self.engine.heap_size);
             let old_heap = self.engine.heap_size;
             self.engine.heap_size = heap_size;
 
             let mut cu_remaining = cu_budget as i64;
             let mut logs = Vec::new();
             let mut return_data = ([0u8; 32], Vec::new());
+
+            // From here on the transaction has executed, whatever its result.
+            if commit {
+                if self.history.len() == transaction::HISTORY_CAPACITY {
+                    self.history.pop_front();
+                }
+                self.history.push_back(signature);
+            }
 
             for ci in compiled_ixs {
                 let prog_id = keys[ci.program_id_index as usize].to_bytes();

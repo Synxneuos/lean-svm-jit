@@ -268,7 +268,7 @@ fn create_with_seed(base: &[u8; 32], seed: &str, owner: &[u8; 32]) -> Result<[u8
 }
 
 /// Exact Solana `DurableNonce::from_blockhash(blockhash)`.
-fn durable_nonce_from_blockhash(blockhash: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn durable_nonce_from_blockhash(blockhash: &[u8; 32]) -> [u8; 32] {
     Sha256::hash_slices(&[b"DURABLE_NONCE", blockhash])
 }
 
@@ -408,7 +408,7 @@ fn sys_transfer(
 
 /// Deserialize Solana `nonce::versions::Versions` (80-byte bincode format).
 /// Returns `(is_legacy, Option<(authority, durable_nonce, lamports_per_signature)>)`.
-fn parse_nonce_state(data: &[u8]) -> Result<(bool, Option<([u8; 32], [u8; 32], u64)>), ExecError> {
+pub(crate) fn parse_nonce_state(data: &[u8]) -> Result<(bool, Option<([u8; 32], [u8; 32], u64)>), ExecError> {
     if data.len() < 8 {
         return Err(ExecError::Builtin(BuiltinError::InvalidAccountData));
     }

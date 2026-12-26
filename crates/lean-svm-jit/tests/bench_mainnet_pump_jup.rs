@@ -182,7 +182,10 @@ fn setup_agave(fix: &MainnetFixture) -> litesvm::LiteSVM {
 }
 
 fn setup_lean(fix: &MainnetFixture, mode: JitMode) -> lean_svm_jit::LiteSVM {
-    let mut svm = lean_svm_jit::LiteSVM::new().with_jit_mode(mode);
+    let mut svm = lean_svm_jit::LiteSVM::new()
+        .with_jit_mode(mode)
+        .with_sigverify(false)
+        .with_blockhash_check(false);
     let mut clk: Clock = svm.get_sysvar();
     clk.slot = fix.slot;
     clk.unix_timestamp = fix.block_time;
