@@ -186,6 +186,10 @@ fn setup_lean(fix: &MainnetFixture, mode: JitMode) -> lean_svm_jit::LiteSVM {
         .with_jit_mode(mode)
         .with_sigverify(false)
         .with_blockhash_check(false);
+    svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
+        lamports_per_byte_year: 5080, // litesvm's default
+        ..Default::default()
+    });
     let mut clk: Clock = svm.get_sysvar();
     clk.slot = fix.slot;
     clk.unix_timestamp = fix.block_time;

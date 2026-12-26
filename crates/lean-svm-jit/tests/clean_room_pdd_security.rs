@@ -687,7 +687,11 @@ fn mk_acc(
 
 #[test]
 fn test_builtins_ata_and_system_security() {
-    let rent = RentData::default();
+    // The expected amounts below are at 5080 lamports per byte.
+    let rent = RentData {
+        lamports_per_byte_year: 5080,
+        ..Default::default()
+    };
     assert_eq!(rent.minimum_balance(165), 1_488_440);
 
     let funder = [11u8; 32];
@@ -707,6 +711,7 @@ fn test_builtins_ata_and_system_security() {
     // Real `spl_associated_token_account.so` CPIs into SystemProgram requesting `funder` writable,
     // which Agave/LiteSVM rejects with `PrivilegeEscalation`.
     let mut engine = SvmEngine::new();
+    engine.set_rent(rent);
     let mut ro_funder_accs = vec![
         mk_acc(funder, 10_000_000, vec![], SYSTEM_PROGRAM_ID, true, false), // READ-ONLY signer!
         mk_acc(ata_key, 0, vec![], SYSTEM_PROGRAM_ID, false, true),

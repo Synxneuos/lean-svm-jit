@@ -464,6 +464,12 @@ impl SvmEngine {
         );
     }
 
+    /// Replace the Rent sysvar.
+    pub fn set_rent(&mut self, rent: RentData) {
+        self.rent = rent;
+        self.sync_sysvar_accounts();
+    }
+
     fn sync_sysvar_accounts(&mut self) {
         self.accounts.insert(
             SYSTEM_PROGRAM_ID,

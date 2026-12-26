@@ -355,6 +355,10 @@ impl DualHarness {
         let payer = Keypair::new();
         let mut ref_svm = RefLiteSVM::new();
         let mut jit_svm = JitLiteSVM::new().with_jit_mode(mode);
+        jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
+            lamports_per_byte_year: 5080, // litesvm's default
+            ..Default::default()
+        });
         ref_svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
         jit_svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
         Self {

@@ -265,6 +265,10 @@ fn run_real_token_lifecycle(
         ref_svm.add_program(token_prog_id, elf).unwrap();
 
         let mut jit_svm = JitLiteSVM::new().with_jit_mode(mode);
+        jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
+            lamports_per_byte_year: 5080, // litesvm's default
+            ..Default::default()
+        });
         jit_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
         jit_svm.add_program(token_prog_id, elf).unwrap();
 
@@ -447,6 +451,10 @@ fn test_real_mainnet_spl_token_pinocchio_token2022_ata_memo_exact_cu() {
     ref_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
     ref_svm.add_program(memo_pid, &memo_elf).unwrap();
     let mut jit_svm = JitLiteSVM::new().with_jit_mode(JitMode::OnTheFly);
+    jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
+        lamports_per_byte_year: 5080, // litesvm's default
+        ..Default::default()
+    });
     jit_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
     jit_svm.add_program(memo_pid, &memo_elf).unwrap();
     let memo_cu = send_both_and_assert_exact_cu(
@@ -485,6 +493,10 @@ fn test_real_mainnet_spl_token_pinocchio_token2022_ata_memo_exact_cu() {
     ref_svm.add_program(ata_pid, &ata_elf).unwrap();
 
     let mut jit_svm = JitLiteSVM::new().with_jit_mode(JitMode::OnTheFly);
+    jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
+        lamports_per_byte_year: 5080, // litesvm's default
+        ..Default::default()
+    });
     jit_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
     jit_svm.add_program(token_pid, &spl_token_elf).unwrap();
     jit_svm.add_program(ata_pid, &ata_elf).unwrap();
@@ -584,6 +596,10 @@ fn test_all_bundled_and_mainnet_elfs_exact_cu() {
         let ref_load = ref_svm.add_program(prog_id, &elf);
 
         let mut jit_svm = JitLiteSVM::new().with_jit_mode(JitMode::OnTheFly);
+        jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
+            lamports_per_byte_year: 5080, // litesvm's default
+            ..Default::default()
+        });
         jit_svm.airdrop(&payer_pk, 10_000_000_000).unwrap();
         let jit_load = jit_svm.add_program(prog_id, &elf);
 
@@ -659,6 +675,10 @@ fn test_all_syscalls_exact_cu_matrix() {
         ref_svm.set_account(state_pk, acc.clone()).unwrap();
 
         let mut jit_svm = JitLiteSVM::new().with_jit_mode(JitMode::OnTheFly);
+        jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
+            lamports_per_byte_year: 5080, // litesvm's default
+            ..Default::default()
+        });
         jit_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
         jit_svm.add_program(prog_id, &elf).unwrap();
         jit_svm.set_account(state_pk, acc).unwrap();
@@ -1033,6 +1053,10 @@ fn test_1000_diverse_programs_exact_cu_and_state_parity() {
 
         for mode in [JitMode::Eager, JitMode::OnTheFly] {
             let mut jit_svm = JitLiteSVM::new().with_jit_mode(mode);
+            jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
+                lamports_per_byte_year: 5080, // litesvm's default
+                ..Default::default()
+            });
             jit_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
             jit_svm.add_program(prog_id, &elf).unwrap();
             jit_svm.set_account(state_pk, state_acc.clone()).unwrap();

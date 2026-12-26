@@ -286,6 +286,10 @@ fn run_rent_state_suite(mode: JitMode) {
 
     let mut ref_svm = RefLiteSVM::new();
     let mut jit_svm = JitLiteSVM::new().with_jit_mode(mode);
+    jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
+        lamports_per_byte_year: 5080, // litesvm's default
+        ..Default::default()
+    });
 
     let min_0 = ref_svm.minimum_balance_for_rent_exemption(0);
     assert_eq!(
