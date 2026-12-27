@@ -463,7 +463,7 @@ impl SbpfMainnetEngine {
         let mut clock = ClockData::default();
         clock.slot = fix.slot;
         clock.unix_timestamp = fix.block_time;
-        let rent = RentData::default();
+        let rent = RentData { lamports_per_byte_year: 5080, ..Default::default() } /* litesvm's default */;
         let syscalls = std::sync::Arc::new(known_syscall_hashes());
 
         let mut engine = Self {

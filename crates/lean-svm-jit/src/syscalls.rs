@@ -76,9 +76,10 @@ pub struct RentData {
 
 impl Default for RentData {
     fn default() -> Self {
-        // Exact Agave 4.x / SIMD-0194 + SIMD-0437 (`set_lamports_per_byte_to_5080`) defaults
+        // Mainnet's Rent sysvar since the last SIMD-0437 step (read 2026-12-26). `litesvm` 0.18.2
+        // still defaults to 5080; set the sysvar to compare with it.
         Self {
-            lamports_per_byte_year: 5080,
+            lamports_per_byte_year: 2575,
             exemption_threshold: 1.0,
             burn_percent: 50,
         }
