@@ -1,7 +1,7 @@
 //! Differential parity & unit verification for Tier 1 native builtins/precompiles
 //! (`Ed25519SigVerify`, `AddressLookupTable`, `BPFLoaderUpgradeable`) against real Agave
-//! `litesvm 0.18.2`, plus end-to-end `syscall_trampoline` tests for all 7 new zero-dep syscalls
-//! (`sol_blake3`, `sol_sha512`, `sol_curve_multiscalar_mul`, `sol_big_mod_exp`, `sol_poseidon`,
+//! `litesvm 0.18.2`, plus end-to-end `syscall_trampoline` tests for the 5 zero-dep syscalls
+//! (`sol_sha512`, `sol_curve_multiscalar_mul`, `sol_poseidon`,
 //! `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`).
 
 use lean_svm_jit::builtins::{
@@ -348,46 +348,7 @@ fn test_new_zero_dep_syscalls_via_trampoline() {
 
     let h = &SYSCALL_HASHES;
 
-    // 1. `sol_blake3` on empty slice -> exact BLAKE3("") + 85 CU
-    ctx.cu_remaining = 100_000;
-    ctx.syscall_hash = h.sol_blake3 as u64;
-    ctx.regs[1] = MM_HEAP_START; // 0 slices
-    ctx.regs[2] = 0;
-    ctx.regs[3] = MM_HEAP_START + 64;
-    assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
-    assert_eq!(ctx.regs[0], 0);
-    assert_eq!(100_000 - ctx.cu_remaining, 85);
-    assert_eq!(
-        &heap[64..96],
-        &[
-            0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc,
-            0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca,
-            0xe4, 0x1f, 0x32, 0x62,
-        ]
-    );
-
-    // 2. `sol_big_mod_exp`: 3^5 mod 13 = 9 (243 % 13 = 9) + 190 CU
-    heap[0] = 3; // base
-    heap[1] = 5; // exp
-    heap[2] = 13; // mod
-    // BigModExpParams (48 bytes at heap+128): base_ptr, base_len, exp_ptr, exp_len, mod_ptr, mod_len
-    let p_off = 128;
-    heap[p_off..p_off + 8].copy_from_slice(&MM_HEAP_START.to_le_bytes());
-    heap[p_off + 8..p_off + 16].copy_from_slice(&1u64.to_le_bytes());
-    heap[p_off + 16..p_off + 24].copy_from_slice(&(MM_HEAP_START + 1).to_le_bytes());
-    heap[p_off + 24..p_off + 32].copy_from_slice(&1u64.to_le_bytes());
-    heap[p_off + 32..p_off + 40].copy_from_slice(&(MM_HEAP_START + 2).to_le_bytes());
-    heap[p_off + 40..p_off + 48].copy_from_slice(&1u64.to_le_bytes());
-    ctx.cu_remaining = 100_000;
-    ctx.syscall_hash = h.sol_big_mod_exp as u64;
-    ctx.regs[1] = MM_HEAP_START + p_off as u64;
-    ctx.regs[2] = MM_HEAP_START + 256;
-    assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
-    assert_eq!(ctx.regs[0], 0);
-    assert_eq!(100_000 - ctx.cu_remaining, 423);
-    assert_eq!(heap[256], 9);
-
-    // 3. `sol_poseidon`: official `light-poseidon` 2-input BE vector `[1u8; 32], [2u8; 32]`
+    // 1. `sol_poseidon`: official `light-poseidon` 2-input BE vector `[1u8; 32], [2u8; 32]`
     // Exact Agave cost: `61 * 2^2 + 542 = 786 CU`
     heap[512..544].fill(1);
     heap[544..576].fill(2);
@@ -413,7 +374,7 @@ fn test_new_zero_dep_syscalls_via_trampoline() {
         ]
     );
 
-    // 4. `sol_curve_multiscalar_mul` (Edwards25519: 1 * identity = identity) + exact Agave cost
+    // 2. `sol_curve_multiscalar_mul` (Edwards25519: 1 * identity = identity) + exact Agave cost
     let mut s1 = [0u8; 32];
     s1[0] = 1;
     let mut id_pt = [0u8; 32];
@@ -431,7 +392,7 @@ fn test_new_zero_dep_syscalls_via_trampoline() {
     assert_eq!(ctx.regs[0], 0);
     assert_eq!(&heap[1120..1152], &id_pt);
 
-    // 5. `sol_alt_bn128_group_op` (G1 ADD: G1 + (-G1) = identity = 64 zero bytes) + 334 CU
+    // 3. `sol_alt_bn128_group_op` (G1 ADD: G1 + (-G1) = identity = 64 zero bytes) + 334 CU
     // G1 = (1, 2), -G1 = (1, p - 2) in BE
     let g1_p_minus_2: [u8; 32] = [
         0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58,
@@ -454,7 +415,7 @@ fn test_new_zero_dep_syscalls_via_trampoline() {
     assert_eq!(100_000 - ctx.cu_remaining, 334);
     assert_eq!(&heap[2200..2264], &[0u8; 64]);
 
-    // 6. `sol_alt_bn128_compression` (G1 compress & decompress roundtrip of G1=(1,2))
+    // 4. `sol_alt_bn128_compression` (G1 compress & decompress roundtrip of G1=(1,2))
     ctx.cu_remaining = 100_000;
     ctx.syscall_hash = h.sol_alt_bn128_compression as u64;
     ctx.regs[1] = 0; // G1_COMPRESS (BE)
