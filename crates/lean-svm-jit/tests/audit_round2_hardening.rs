@@ -1041,24 +1041,4 @@ fn test_audit_r2_agave_conformance_poseidon_and_curve_output_order() {
         assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
         assert_eq!(ctx.regs[0], 1);
     }
-
-    // 3. sol_big_mod_exp Agave parity: even modulus + RO output buffer => SyscallAbort
-    //    (Agave executes big_mod_exp BEFORE translating output buffer!).
-    heap[0..8].copy_from_slice(&(MM_HEAP_START + 128).to_le_bytes()); // base_addr
-    heap[8..16].copy_from_slice(&1u64.to_le_bytes()); // base_len
-    heap[16..24].copy_from_slice(&(MM_HEAP_START + 129).to_le_bytes()); // exp_addr
-    heap[24..32].copy_from_slice(&1u64.to_le_bytes()); // exp_len
-    heap[32..40].copy_from_slice(&(MM_HEAP_START + 130).to_le_bytes()); // mod_addr
-    heap[40..48].copy_from_slice(&1u64.to_le_bytes()); // mod_len
-    heap[128] = 3;
-    heap[129] = 2;
-    heap[130] = 4; // even modulus -> InvalidAttribute -> SyscallAbort
-    {
-        let mut ctx = make_ctx(&mut heap, &ro, &mut state);
-        ctx.syscall_hash = h.sol_big_mod_exp as u64;
-        ctx.regs[1] = MM_HEAP_START;
-        ctx.regs[2] = 0x1_0000_0000; // RO output buffer!
-        assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 1);
-        assert_eq!(ctx.exit_code, ExitCode::SyscallAbort as u32);
-    }
 }

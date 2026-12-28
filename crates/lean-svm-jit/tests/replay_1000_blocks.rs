@@ -306,13 +306,11 @@ fn known_syscall_hashes() -> HashSet<u32> {
         h.sol_memcmp,
         h.sol_sha256,
         h.sol_keccak256,
-        h.sol_blake3,
         h.sol_sha512,
         h.sol_secp256k1_recover,
         h.sol_curve_validate_point,
         h.sol_curve_group_op,
         h.sol_curve_multiscalar_mul,
-        h.sol_big_mod_exp,
         h.sol_poseidon,
         h.sol_alt_bn128_group_op,
         h.sol_alt_bn128_compression,
@@ -328,7 +326,6 @@ fn known_syscall_hashes() -> HashSet<u32> {
         h.sol_set_return_data,
         h.sol_get_return_data,
         h.sol_get_stack_height,
-        h.sol_remaining_cu,
         h.sol_alloc_free,
         h.sol_invoke_signed_c,
         h.sol_invoke_signed_rust,
@@ -390,7 +387,7 @@ unsafe extern "C" fn cow_mainnet_trampoline(ctx_ptr: u64) -> u32 {
             (ctx.regs[1], ctx.regs[3], 0, 0)
         } else if h_sys == h.sol_memcmp {
             (ctx.regs[4], 4, 0, 0)
-        } else if h_sys == h.sol_sha256 || h_sys == h.sol_keccak256 || h_sys == h.sol_blake3 {
+        } else if h_sys == h.sol_sha256 || h_sys == h.sol_keccak256 {
             (ctx.regs[3], 32, 0, 0)
         } else if h_sys == h.sol_sha512 {
             (ctx.regs[3], 64, 0, 0)
@@ -418,8 +415,6 @@ unsafe extern "C" fn cow_mainnet_trampoline(ctx_ptr: u64) -> u32 {
             (ctx.regs[5], 32, 0, 0)
         } else if h_sys == h.sol_alt_bn128_group_op || h_sys == h.sol_alt_bn128_compression {
             (ctx.regs[4], 128, 0, 0)
-        } else if h_sys == h.sol_big_mod_exp {
-            (ctx.regs[2], u64::MAX, 0, 0)
         } else if is_cpi {
             // CPI can update `AccountInfo` slice structs (`r2`) in caller memory!
             (ctx.regs[2], ctx.regs[3].saturating_mul(64), 0, 0)
@@ -497,7 +492,7 @@ unsafe extern "C" fn cow_mainnet_trampoline(ctx_ptr: u64) -> u32 {
                     PROF_SYS_LOG_NS.with(|c| c.set(c.get() + dt));
                 } else if h_sys == h.sol_memcpy || h_sys == h.sol_memmove || h_sys == h.sol_memset || h_sys == h.sol_memcmp {
                     PROF_SYS_MEM_NS.with(|c| c.set(c.get() + dt));
-                } else if h_sys == h.sol_sha256 || h_sys == h.sol_keccak256 || h_sys == h.sol_blake3 || h_sys == h.sol_sha512 {
+                } else if h_sys == h.sol_sha256 || h_sys == h.sol_keccak256 || h_sys == h.sol_sha512 {
                     PROF_SYS_HASH_NS.with(|c| c.set(c.get() + dt));
                 } else {
                     PROF_SYS_OTHER_NS.with(|c| c.set(c.get() + dt));

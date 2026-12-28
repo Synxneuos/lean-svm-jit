@@ -302,3 +302,22 @@ fn epoch_stake_is_zero_without_stake() {
         }
     }
 }
+
+/// Their features are not active on mainnet, so there these syscalls do not exist (#39).
+#[test]
+fn syscalls_that_mainnet_lacks_are_refused() {
+    let run = |name: &str, mode| {
+        let mut asm = Asm::default();
+        asm.syscall(name);
+        asm.op(0xb7, 0, 0, 0, 0);
+        Pair::new(&asm.finish(), mode).send(&[call(&[])])
+    };
+    for mode in [JitMode::OnTheFly, JitMode::Eager] {
+        assert_eq!(run("sol_get_stack_height", mode), both("Ok"));
+        for name in ["sol_blake3", "sol_big_mod_exp", "sol_remaining_compute_units", "sol_no_such_syscall"] {
+            let (agave, jit) = run(name, mode);
+            assert_eq!(agave, "InstructionError(0, ProgramFailedToComplete)", "{name}");
+            assert_eq!(jit, "SyscallAbort", "{name}"); // this engine's name for it
+        }
+    }
+}

@@ -12,7 +12,7 @@ use crate::crypto::{
 use crate::crypto_ext::{
     alt_bn128_g1_add, alt_bn128_g1_compress, alt_bn128_g1_decompress, alt_bn128_g1_mul,
     alt_bn128_g2_add, alt_bn128_g2_compress, alt_bn128_g2_decompress, alt_bn128_g2_mul,
-    alt_bn128_pairing, big_mod_exp_cu_cost, big_mod_exp_le, poseidon_bn254_x5, Blake3,
+    alt_bn128_pairing, poseidon_bn254_x5,
 };
 use crate::jit::{ExitCode, JitContext};
 use crate::memory::{
@@ -148,13 +148,11 @@ pub struct SyscallHashes {
     pub sol_memcmp: u32,
     pub sol_sha256: u32,
     pub sol_keccak256: u32,
-    pub sol_blake3: u32,
     pub sol_sha512: u32,
     pub sol_secp256k1_recover: u32,
     pub sol_curve_validate_point: u32,
     pub sol_curve_group_op: u32,
     pub sol_curve_multiscalar_mul: u32,
-    pub sol_big_mod_exp: u32,
     pub sol_poseidon: u32,
     pub sol_alt_bn128_group_op: u32,
     pub sol_alt_bn128_compression: u32,
@@ -171,12 +169,13 @@ pub struct SyscallHashes {
     pub sol_get_return_data: u32,
     pub sol_get_stack_height: u32,
     pub sol_get_epoch_stake: u32,
-    pub sol_remaining_cu: u32,
     pub sol_alloc_free: u32,
     pub sol_invoke_signed_c: u32,
     pub sol_invoke_signed_rust: u32,
 }
 
+/// `sol_blake3`, `sol_big_mod_exp` and `sol_remaining_compute_units` are left out: their features are not active on
+/// mainnet (read 2026-12-27), so there a program that calls one fails.
 impl SyscallHashes {
     pub const fn compute() -> Self {
         Self {
@@ -193,13 +192,11 @@ impl SyscallHashes {
             sol_memcmp: murmur3_32(b"sol_memcmp_"),
             sol_sha256: murmur3_32(b"sol_sha256"),
             sol_keccak256: murmur3_32(b"sol_keccak256"),
-            sol_blake3: murmur3_32(b"sol_blake3"),
             sol_sha512: murmur3_32(b"sol_sha512"),
             sol_secp256k1_recover: murmur3_32(b"sol_secp256k1_recover"),
             sol_curve_validate_point: murmur3_32(b"sol_curve_validate_point"),
             sol_curve_group_op: murmur3_32(b"sol_curve_group_op"),
             sol_curve_multiscalar_mul: murmur3_32(b"sol_curve_multiscalar_mul"),
-            sol_big_mod_exp: murmur3_32(b"sol_big_mod_exp"),
             sol_poseidon: murmur3_32(b"sol_poseidon"),
             sol_alt_bn128_group_op: murmur3_32(b"sol_alt_bn128_group_op"),
             sol_alt_bn128_compression: murmur3_32(b"sol_alt_bn128_compression"),
@@ -216,7 +213,6 @@ impl SyscallHashes {
             sol_get_return_data: murmur3_32(b"sol_get_return_data"),
             sol_get_stack_height: murmur3_32(b"sol_get_stack_height"),
             sol_get_epoch_stake: murmur3_32(b"sol_get_epoch_stake"),
-            sol_remaining_cu: murmur3_32(b"sol_remaining_compute_units"),
             sol_alloc_free: murmur3_32(b"sol_alloc_free_"),
             sol_invoke_signed_c: murmur3_32(b"sol_invoke_signed_c"),
             sol_invoke_signed_rust: murmur3_32(b"sol_invoke_signed_rust"),
@@ -237,13 +233,11 @@ impl SyscallHashes {
             || hash == self.sol_memcmp
             || hash == self.sol_sha256
             || hash == self.sol_keccak256
-            || hash == self.sol_blake3
             || hash == self.sol_sha512
             || hash == self.sol_secp256k1_recover
             || hash == self.sol_curve_validate_point
             || hash == self.sol_curve_group_op
             || hash == self.sol_curve_multiscalar_mul
-            || hash == self.sol_big_mod_exp
             || hash == self.sol_poseidon
             || hash == self.sol_alt_bn128_group_op
             || hash == self.sol_alt_bn128_compression
@@ -260,7 +254,6 @@ impl SyscallHashes {
             || hash == self.sol_get_return_data
             || hash == self.sol_get_stack_height
             || hash == self.sol_get_epoch_stake
-            || hash == self.sol_remaining_cu
             || hash == self.sol_alloc_free
             || hash == self.sol_invoke_signed_c
             || hash == self.sol_invoke_signed_rust
@@ -602,7 +595,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         return 0;
     }
 
-    if hash == h.sol_sha256 || hash == h.sol_keccak256 || hash == h.sol_blake3 || hash == h.sol_sha512 {
+    if hash == h.sol_sha256 || hash == h.sol_keccak256 || hash == h.sol_sha512 {
         let count = r2 as usize;
         if count > 20_000 {
             ctx.exit_code = ExitCode::SyscallAbort as u32;
@@ -622,15 +615,12 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         enum ActiveHasher {
             Sha256(Sha256),
             Keccak256(Keccak256),
-            Blake3(Box<Blake3>),
             Sha512(Sha512),
         }
         let mut hasher = if hash == h.sol_sha256 {
             ActiveHasher::Sha256(Sha256::new())
         } else if hash == h.sol_keccak256 {
             ActiveHasher::Keccak256(Keccak256::new())
-        } else if hash == h.sol_blake3 {
-            ActiveHasher::Blake3(Box::new(Blake3::new()))
         } else {
             ActiveHasher::Sha512(Sha512::new())
         };
@@ -651,7 +641,6 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             match &mut hasher {
                 ActiveHasher::Sha256(s) => s.update(chunk),
                 ActiveHasher::Keccak256(k) => k.update(chunk),
-                ActiveHasher::Blake3(b) => b.update(chunk),
                 ActiveHasher::Sha512(s) => s.update(chunk),
             }
         }
@@ -668,7 +657,6 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 let digest = match other {
                     ActiveHasher::Sha256(s) => s.finalize(),
                     ActiveHasher::Keccak256(k) => k.finalize(),
-                    ActiveHasher::Blake3(b) => b.finalize(),
                     ActiveHasher::Sha512(_) => unreachable!(),
                 };
                 let Some(out) = translate_guest_slice_mut(&ctx.regions, r3, 32) else {
@@ -850,59 +838,6 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 ctx.regs[0] = 1;
             }
         }
-        return 0;
-    }
-
-    if hash == h.sol_big_mod_exp {
-        // Exact Agave 4.3.2 / SIMD-0529 `SyscallBigModExp`:
-        // r1 = params_addr (BigModExpParams: 6 * u64 = 48 bytes), r2 = result_addr
-        if !consume_cu(ctx, 422) {
-            return 1;
-        }
-        let Some(pbytes) = translate_guest_slice(&ctx.regions, r1, 48, false) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        let base_addr = u64::from_le_bytes(pbytes[0..8].try_into().unwrap());
-        let base_len = u64::from_le_bytes(pbytes[8..16].try_into().unwrap());
-        let exp_addr = u64::from_le_bytes(pbytes[16..24].try_into().unwrap());
-        let exp_len = u64::from_le_bytes(pbytes[24..32].try_into().unwrap());
-        let mod_addr = u64::from_le_bytes(pbytes[32..40].try_into().unwrap());
-        let mod_len = u64::from_le_bytes(pbytes[40..48].try_into().unwrap());
-        if base_len > 512 || exp_len > 512 || mod_len > 512 {
-            ctx.exit_code = ExitCode::SyscallAbort as u32;
-            return 1;
-        }
-        let Some(exp_slice) = translate_guest_slice(&ctx.regions, exp_addr, exp_len as usize, false) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        let Some(op_cost) = big_mod_exp_cu_cost(base_len, mod_len, exp_slice) else {
-            ctx.cu_remaining = -1;
-            ctx.exit_code = ExitCode::OutOfCompute as u32;
-            return 1;
-        };
-        if !consume_cu(ctx, op_cost) {
-            return 1;
-        }
-        let Some(base_slice) = translate_guest_slice(&ctx.regions, base_addr, base_len as usize, false) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        let Some(mod_slice) = translate_guest_slice(&ctx.regions, mod_addr, mod_len as usize, false) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        let Some(val) = big_mod_exp_le(base_slice, exp_slice, mod_slice) else {
-            ctx.exit_code = ExitCode::SyscallAbort as u32;
-            return 1;
-        };
-        let Some(dst) = translate_guest_slice_mut(&ctx.regions, r2, mod_len as usize) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        dst.copy_from_slice(&val);
-        ctx.regs[0] = 0;
         return 0;
     }
 
@@ -1429,14 +1364,6 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         ctx.regs[0] = 0;
-        return 0;
-    }
-
-    if hash == h.sol_remaining_cu {
-        if !consume_cu(ctx, 100) {
-            return 1;
-        }
-        ctx.regs[0] = ctx.cu_remaining.max(0) as u64;
         return 0;
     }
 
