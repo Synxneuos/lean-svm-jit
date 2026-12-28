@@ -2,13 +2,18 @@
 //! recent blockhash, `ComputeBudget` instructions and the fee.
 
 use crate::builtins::{
-    durable_nonce_from_blockhash, parse_nonce_state, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID,
+    active_lookup_addresses, durable_nonce_from_blockhash, parse_nonce_state,
+    ADDRESS_LOOKUP_TABLE_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID,
     SYSTEM_PROGRAM_ID,
 };
 use crate::runtime::{
     BuiltinError, ExecError, SvmEngine, DEFAULT_FEE_PER_SIG, MAX_COMPUTE_BUDGET,
 };
+use solana_address::Address;
+use solana_message::v0::{LoadedAddresses, LoadedMessage, MessageAddressTableLookup};
+use solana_message::VersionedMessage;
 use solana_transaction::versioned::VersionedTransaction;
+use std::collections::HashSet;
 
 /// Executed transactions remembered for the replay check (`litesvm`'s default).
 pub(crate) const HISTORY_CAPACITY: usize = 32;
@@ -30,17 +35,76 @@ pub(crate) struct Budget {
     pub heap_size: Option<usize>,
 }
 
-/// Signature count, index bounds and unique account keys. Later code indexes on these.
-pub(crate) fn check_form(tx: &VersionedTransaction) -> Result<(), ExecError> {
+/// The accounts of a transaction, those from address lookup tables after the message's own.
+/// An instruction's account indices point into this.
+pub(crate) struct Accounts {
+    pub keys: Vec<Address>,
+    pub writable: Vec<bool>,
+}
+
+/// Signature count, index bounds, address lookup tables and unique account keys. Later code
+/// indexes on these.
+pub(crate) fn check_form(
+    tx: &VersionedTransaction,
+    engine: &SvmEngine,
+) -> Result<Accounts, ExecError> {
     tx.sanitize().map_err(|_| ExecError::SanitizeFailure)?;
-    let keys = tx.message.static_account_keys();
+    let accounts = match &tx.message {
+        VersionedMessage::V0(message) => {
+            let tables = &message.address_table_lookups;
+            let loaded = tables
+                .iter()
+                .map(|lookup| look_up(lookup, engine))
+                .collect::<Result<LoadedAddresses, _>>()?;
+            let message = LoadedMessage::new_borrowed(message, &loaded, &HashSet::new());
+            let keys: Vec<Address> = message.account_keys().iter().copied().collect();
+            let writable = (0..keys.len()).map(|i| message.is_writable(i)).collect();
+            Accounts { keys, writable }
+        }
+        message => {
+            let keys = message.static_account_keys().to_vec();
+            let writable = (0..keys.len())
+                .map(|i| {
+                    message.is_maybe_writable_with_reserved_addresses(i, None::<&HashSet<Address>>)
+                })
+                .collect();
+            Accounts { keys, writable }
+        }
+    };
+    let keys = &accounts.keys;
     if keys.len() > MAX_ACCOUNT_LOCKS {
-        return Err(ExecError::RuntimeViolation("too many account locks"));
+        return Err(ExecError::TooManyAccountLocks);
     }
     if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
         return Err(ExecError::AccountLoadedTwice);
     }
-    Ok(())
+    Ok(accounts)
+}
+
+/// The addresses that a transaction takes from one table (Agave's `AddressLookupTable::lookup`).
+fn look_up(
+    lookup: &MessageAddressTableLookup,
+    engine: &SvmEngine,
+) -> Result<LoadedAddresses, ExecError> {
+    let table = engine
+        .accounts
+        .get(&lookup.account_key.to_bytes())
+        .ok_or(ExecError::AddressLookupTableNotFound)?;
+    if table.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+        return Err(ExecError::InvalidAddressLookupTableOwner);
+    }
+    let addresses = active_lookup_addresses(&table.data, engine.clock.slot)?;
+    let pick = |indexes: &[u8]| {
+        indexes
+            .iter()
+            .map(|&i| addresses.get(i as usize).copied().map(Address::new_from_array))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(ExecError::InvalidAddressLookupTableIndex)
+    };
+    Ok(LoadedAddresses {
+        writable: pick(&lookup.writable_indexes)?,
+        readonly: pick(&lookup.readonly_indexes)?,
+    })
 }
 
 pub(crate) fn verify_signatures(tx: &VersionedTransaction) -> Result<(), ExecError> {
@@ -85,7 +149,9 @@ fn advances_nonce(tx: &VersionedTransaction, engine: &SvmEngine, recent: &[u8; 3
         return false;
     };
     let nonce_index = nonce_index as usize;
-    if keys[first.program_id_index as usize].to_bytes() != SYSTEM_PROGRAM_ID
+    // A nonce account from a lookup table does not count.
+    if nonce_index >= keys.len()
+        || keys[first.program_id_index as usize].to_bytes() != SYSTEM_PROGRAM_ID
         || first.data.get(..4) != Some(&4u32.to_le_bytes()[..])
         || !message.is_maybe_writable_with_reserved_addresses(
             nonce_index,

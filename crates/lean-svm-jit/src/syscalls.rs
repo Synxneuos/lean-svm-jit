@@ -1642,6 +1642,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             }
         }
 
+        if !crate::builtins::may_be_called(&callee_pid, &ix_data) {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+
         // Exact Agave 4.x CPI `account_infos` translation cost: `(account_infos_len * 80) / 250`
         let account_infos_len = r3;
         if account_infos_len > 255 {

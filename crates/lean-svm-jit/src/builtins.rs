@@ -8,7 +8,9 @@
 //! - SPL Token-2022 Program (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`): `spl_token_2022.so`
 //! - Associated Token Account Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`): `spl_associated_token_account.so`
 
-use crate::crypto::{create_program_address, ed25519_verify, find_program_address, Sha256};
+use crate::crypto::{
+    create_program_address, ed25519_verify, find_program_address, is_on_ed25519_curve, Sha256,
+};
 use crate::memory::InvokeAccount;
 use crate::runtime::{BuiltinError, ExecError};
 use crate::syscalls::RentData;
@@ -143,6 +145,13 @@ pub const INCINERATOR_ID: [u8; 32] = [
     0, 51, 144, 114, 141, 52, 17, 96, 121, 189, 201, 17, 191, 255, 0, 219, 212, 77, 46, 205, 204,
     247, 156, 166, 225, 0, 56, 225, 0, 0, 0, 0,
 ];
+
+/// Whether a program may call this one (Agave's `check_authorized_program`): never the signature
+/// check, and of the upgradeable loader only Upgrade, SetAuthority, SetAuthorityChecked and Close.
+pub(crate) fn may_be_called(program_id: &[u8; 32], data: &[u8]) -> bool {
+    *program_id != ED25519_PROGRAM_ID
+        && (*program_id != BPF_LOADER_UPGRADEABLE_ID || matches!(data.first(), Some(3 | 4 | 5 | 7)))
+}
 
 pub fn is_builtin_program(program_id: &[u8; 32]) -> bool {
     *program_id == SYSTEM_PROGRAM_ID
@@ -859,31 +868,36 @@ fn exec_system_program(
 
 /// Exact Agave `solana_sdk::ed25519_instruction::verify` (0 CU precompile).
 /// Supports cross-instruction signature/pubkey/message references via `tx_ix_datas`.
+/// An error is the number of Agave's `PrecompileError`.
 pub fn verify_ed25519_precompile(data: &[u8], tx_ix_datas: &[&[u8]]) -> Result<(), u64> {
+    const INVALID_PUBLIC_KEY: u64 = 0;
+    const INVALID_SIGNATURE: u64 = 2;
+    const INVALID_DATA_OFFSETS: u64 = 3;
+    const INVALID_INSTRUCTION_DATA_SIZE: u64 = 4;
     const OFFSETS_START: usize = 2;
     const OFFSETS_SIZE: usize = 14;
     if data.len() < OFFSETS_START {
-        return Err(1); // InvalidInstructionDataSize
+        return Err(INVALID_INSTRUCTION_DATA_SIZE);
     }
     let num_sigs = data[0] as usize;
     if num_sigs == 0 && data.len() > OFFSETS_START {
-        return Err(1);
+        return Err(INVALID_INSTRUCTION_DATA_SIZE);
     }
     let expected = num_sigs
         .saturating_mul(OFFSETS_SIZE)
         .saturating_add(OFFSETS_START);
     if data.len() < expected {
-        return Err(1);
+        return Err(INVALID_INSTRUCTION_DATA_SIZE);
     }
     let get_slice = |ix_idx: u16, offset: u16, size: usize| -> Result<&[u8], u64> {
         let src = if ix_idx == u16::MAX {
             data
         } else {
-            tx_ix_datas.get(ix_idx as usize).copied().ok_or(2u64)?
+            tx_ix_datas.get(ix_idx as usize).copied().ok_or(INVALID_DATA_OFFSETS)?
         };
         let start = offset as usize;
         let end = start.saturating_add(size);
-        src.get(start..end).ok_or(2u64)
+        src.get(start..end).ok_or(INVALID_DATA_OFFSETS)
     };
     for i in 0..num_sigs {
         let off = OFFSETS_START + i * OFFSETS_SIZE;
@@ -895,14 +909,17 @@ pub fn verify_ed25519_precompile(data: &[u8], tx_ix_datas: &[&[u8]]) -> Result<(
         let msg_size = u16::from_le_bytes([data[off + 10], data[off + 11]]) as usize;
         let msg_ix = u16::from_le_bytes([data[off + 12], data[off + 13]]);
 
-        let sig_bytes = get_slice(sig_ix, sig_offset, 64)?;
-        let pk_bytes = get_slice(pk_ix, pk_offset, 32)?;
+        let sig: [u8; 64] = get_slice(sig_ix, sig_offset, 64)?.try_into().unwrap();
+        if sig[63] & 0xE0 != 0 {
+            return Err(INVALID_SIGNATURE);
+        }
+        let pk: [u8; 32] = get_slice(pk_ix, pk_offset, 32)?.try_into().unwrap();
+        if !is_on_ed25519_curve(&pk) {
+            return Err(INVALID_PUBLIC_KEY);
+        }
         let msg_bytes = get_slice(msg_ix, msg_offset, msg_size)?;
-
-        let sig: [u8; 64] = sig_bytes.try_into().map_err(|_| 3u64)?;
-        let pk: [u8; 32] = pk_bytes.try_into().map_err(|_| 4u64)?;
         if !ed25519_verify(&pk, &sig, msg_bytes) {
-            return Err(3); // InvalidSignature
+            return Err(INVALID_SIGNATURE);
         }
     }
     Ok(())
@@ -949,6 +966,25 @@ fn parse_alt_meta(data: &[u8]) -> Result<AltMeta, u64> {
         last_extended_slot_start_index,
         authority,
     })
+}
+
+/// The addresses of a lookup table that a transaction may use at `slot`. A deactivated table works
+/// for as long as its slot is among the last 512, which on mainnet is the length of `SlotHashes`.
+#[cfg(feature = "litesvm-compat")]
+pub(crate) fn active_lookup_addresses(data: &[u8], slot: u64) -> Result<&[[u8; 32]], ExecError> {
+    let meta = parse_alt_meta(data).map_err(|_| ExecError::InvalidAddressLookupTableData)?;
+    let since = slot.checked_sub(meta.deactivation_slot);
+    if meta.deactivation_slot != u64::MAX && !since.is_some_and(|slots| slots <= 512) {
+        return Err(ExecError::AddressLookupTableNotFound);
+    }
+    let (addresses, _) = data[LOOKUP_TABLE_META_SIZE..].as_chunks::<32>();
+    if slot > meta.last_extended_slot {
+        return Ok(addresses);
+    }
+    // What was added in this slot does not count yet.
+    addresses
+        .get(..meta.last_extended_slot_start_index as usize)
+        .ok_or(ExecError::InvalidAddressLookupTableIndex)
 }
 
 fn write_alt_meta(data: &mut [u8], meta: AltMeta) -> Result<(), u64> {
