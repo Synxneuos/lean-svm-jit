@@ -11,6 +11,7 @@
 use crate::crypto::{create_program_address, ed25519_verify, find_program_address, Sha256};
 use crate::memory::InvokeAccount;
 use crate::runtime::{BuiltinError, ExecError};
+use crate::sbpf::{parse_elf, verify_loaded_elf};
 use crate::syscalls::RentData;
 
 pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
@@ -223,8 +224,6 @@ pub(crate) fn execute_builtin_typed(
             .map_err(ExecError::from_program_return)
     } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
         exec_bpf_loader_upgradeable(accounts, data, slot, rent)
-            .map(|()| 2_370)
-            .map_err(ExecError::from_program_return)
     } else {
         Err(ExecError::ProgramNotFound)
     }
@@ -1043,10 +1042,10 @@ fn exec_address_lookup_table_program(
             let authority_key = accounts[1].key;
             let mut meta = parse_alt_meta(&accounts[0].account.data)?;
             if meta.authority.is_none() {
-                return Err(14u64 << 32); // Immutable
+                return Err(25u64 << 32); // Immutable
             }
             if meta.authority != Some(authority_key) {
-                return Err(15u64 << 32); // IncorrectAuthority
+                return Err(26u64 << 32); // IncorrectAuthority
             }
             if meta.deactivation_slot != u64::MAX {
                 return Err(2u64 << 32);
@@ -1082,10 +1081,10 @@ fn exec_address_lookup_table_program(
             let authority_key = accounts[1].key;
             let mut meta = parse_alt_meta(&accounts[0].account.data)?;
             if meta.authority.is_none() {
-                return Err(14u64 << 32);
+                return Err(25u64 << 32);
             }
             if meta.authority != Some(authority_key) {
-                return Err(15u64 << 32);
+                return Err(26u64 << 32);
             }
             if meta.deactivation_slot != u64::MAX {
                 return Err(2u64 << 32);
@@ -1137,10 +1136,10 @@ fn exec_address_lookup_table_program(
             let authority_key = accounts[1].key;
             let mut meta = parse_alt_meta(&accounts[0].account.data)?;
             if meta.authority.is_none() {
-                return Err(14u64 << 32);
+                return Err(25u64 << 32);
             }
             if meta.authority != Some(authority_key) {
-                return Err(15u64 << 32);
+                return Err(26u64 << 32);
             }
             if meta.deactivation_slot != u64::MAX {
                 return Err(2u64 << 32);
@@ -1165,10 +1164,10 @@ fn exec_address_lookup_table_program(
             let authority_key = accounts[1].key;
             let meta = parse_alt_meta(&accounts[0].account.data)?;
             if meta.authority.is_none() {
-                return Err(14u64 << 32);
+                return Err(25u64 << 32);
             }
             if meta.authority != Some(authority_key) {
-                return Err(15u64 << 32);
+                return Err(26u64 << 32);
             }
             if meta.deactivation_slot == u64::MAX
                 || slot <= meta.deactivation_slot.saturating_add(512)
@@ -1270,14 +1269,14 @@ fn write_loader_v3_state(data: &mut [u8], st: &LoaderV3State) -> Result<(), u64>
     match st {
         LoaderV3State::Uninitialized => {
             if data.len() < LOADER_V3_UNINIT_SIZE {
-                return Err(10u64 << 32);
+                return Err(5u64 << 32);
             }
             data[0..4].copy_from_slice(&0u32.to_le_bytes());
         }
         LoaderV3State::Buffer { authority } => {
             let need = if authority.is_some() { LOADER_V3_BUFFER_META_SIZE } else { 5 };
             if data.len() < need {
-                return Err(10u64 << 32);
+                return Err(5u64 << 32);
             }
             data[0..4].copy_from_slice(&1u32.to_le_bytes());
             if let Some(k) = authority {
@@ -1289,7 +1288,7 @@ fn write_loader_v3_state(data: &mut [u8], st: &LoaderV3State) -> Result<(), u64>
         }
         LoaderV3State::Program { programdata_address } => {
             if data.len() < LOADER_V3_PROGRAM_SIZE {
-                return Err(10u64 << 32);
+                return Err(5u64 << 32);
             }
             data[0..4].copy_from_slice(&2u32.to_le_bytes());
             data[4..36].copy_from_slice(programdata_address);
@@ -1297,7 +1296,7 @@ fn write_loader_v3_state(data: &mut [u8], st: &LoaderV3State) -> Result<(), u64>
         LoaderV3State::ProgramData { slot, authority } => {
             let need = if authority.is_some() { LOADER_V3_PROGRAMDATA_META_SIZE } else { 13 };
             if data.len() < need {
-                return Err(10u64 << 32);
+                return Err(5u64 << 32);
             }
             data[0..4].copy_from_slice(&3u32.to_le_bytes());
             data[4..12].copy_from_slice(&slot.to_le_bytes());
@@ -1312,401 +1311,378 @@ fn write_loader_v3_state(data: &mut [u8], st: &LoaderV3State) -> Result<(), u64>
     Ok(())
 }
 
+/// `BorrowedInstructionAccount::can_data_be_changed`: only a writable account, and only one that the loader owns.
+fn loader_may_change_data(a: &InvokeAccount) -> Result<(), ExecError> {
+    if !a.is_writable {
+        return Err(ExecError::ReadonlyDataModified);
+    }
+    if a.account.owner != BPF_LOADER_UPGRADEABLE_ID {
+        return Err(ExecError::ExternalAccountDataModified);
+    }
+    Ok(())
+}
+
+/// `BorrowedInstructionAccount::set_lamports`, for the loader.
+fn loader_set_lamports(a: &mut InvokeAccount, lamports: u64) -> Result<(), ExecError> {
+    if a.account.owner != BPF_LOADER_UPGRADEABLE_ID && lamports < a.account.lamports {
+        return Err(ExecError::ExternalAccountLamportSpend);
+    }
+    if !a.is_writable {
+        return Err(ExecError::ReadonlyLamportChange);
+    }
+    a.account.lamports = lamports;
+    Ok(())
+}
+
+fn loader_add_lamports(a: &mut InvokeAccount, lamports: u64) -> Result<(), ExecError> {
+    let sum = a
+        .account
+        .lamports
+        .checked_add(lamports)
+        .ok_or(ExecError::Builtin(BuiltinError::ArithmeticOverflow))?;
+    loader_set_lamports(a, sum)
+}
+
+fn loader_state(a: &InvokeAccount) -> Result<LoaderV3State, ExecError> {
+    parse_loader_v3_state(&a.account.data).map_err(ExecError::from_program_return)
+}
+
+fn set_loader_state(a: &mut InvokeAccount, st: &LoaderV3State) -> Result<(), ExecError> {
+    loader_may_change_data(a)?;
+    write_loader_v3_state(&mut a.account.data, st).map_err(ExecError::from_program_return)
+}
+
+/// The authority in the account has to be `given`, and to sign.
+fn check_loader_authority(held: Option<[u8; 32]>, given: &InvokeAccount) -> Result<(), ExecError> {
+    if held.is_none() {
+        return Err(ExecError::Builtin(BuiltinError::Immutable));
+    }
+    check_upgrade_authority(held, given)
+}
+
+/// As `check_loader_authority`, where Agave has no error of its own for an account without authority.
+fn check_upgrade_authority(held: Option<[u8; 32]>, given: &InvokeAccount) -> Result<(), ExecError> {
+    if held != Some(given.key) {
+        return Err(ExecError::Builtin(BuiltinError::IncorrectAuthority));
+    }
+    if !given.is_signer {
+        return Err(ExecError::Builtin(BuiltinError::MissingRequiredSignature));
+    }
+    Ok(())
+}
+
+/// The program bytes in the buffer `buffer`, which `authority` signs for (`Deploy` and `Upgrade`).
+fn checked_buffer(buffer: &InvokeAccount, authority: &InvokeAccount) -> Result<Vec<u8>, ExecError> {
+    if !buffer.is_writable {
+        return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
+    }
+    if buffer.account.owner != BPF_LOADER_UPGRADEABLE_ID {
+        return Err(ExecError::Builtin(BuiltinError::IncorrectProgramId));
+    }
+    let LoaderV3State::Buffer { authority: held } = loader_state(buffer)? else {
+        return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
+    };
+    check_upgrade_authority(held, authority)?;
+    match buffer.account.data.get(LOADER_V3_BUFFER_META_SIZE..) {
+        Some(elf) if !elf.is_empty() => Ok(elf.to_vec()),
+        _ => Err(ExecError::Builtin(BuiltinError::InvalidAccountData)),
+    }
+}
+
+/// What is deployed has to be a program that this engine runs (`deploy_program!`).
+fn check_program(elf: &[u8]) -> Result<(), ExecError> {
+    parse_elf(elf)
+        .and_then(|elf| verify_loaded_elf(&elf))
+        .map(|_| ())
+        .map_err(|_| ExecError::Builtin(BuiltinError::InvalidAccountData))
+}
+
+/// The loader's own instructions, in the order of Agave's checks (`solana-bpf-loader-program` 4.3.2,
+/// `process_loader_upgradeable_instruction`). Not made here: mainnet's refusal to deploy sBPF v0 to v2.
 fn exec_bpf_loader_upgradeable(
     accounts: &mut [InvokeAccount],
     data: &[u8],
     slot: u64,
     rent: &RentData,
-) -> Result<(), u64> {
-    if data.len() < 4 {
-        return Err(3u64 << 32);
-    }
-    let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+) -> Result<u64, ExecError> {
+    use BuiltinError::*;
+    // What the loader costs, and with a call of the System Program
+    const ALONE: u64 = 2_370;
+    const WITH_CALL: u64 = ALONE + 150;
+    let err = |e: BuiltinError| Err(ExecError::Builtin(e));
+    let bad_ix = ExecError::Builtin(InvalidInstructionData);
+    let ix_u32 = |at: usize| data.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let ix_u64 = |at: usize| data.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    let disc = ix_u32(0).ok_or(bad_ix.clone())?;
     match disc {
         // 0: InitializeBuffer
         0 => {
-            if accounts.len() < 2 || !accounts[0].is_writable {
-                return Err(11u64 << 32);
+            if accounts.len() < 2 {
+                return Err(ExecError::MissingAccount);
             }
-            if !matches!(parse_loader_v3_state(&accounts[0].account.data)?, LoaderV3State::Uninitialized) {
-                return Err(6u64 << 32); // AccountAlreadyInitialized
+            if !matches!(loader_state(&accounts[0])?, LoaderV3State::Uninitialized) {
+                return err(AccountAlreadyInitialized);
             }
-            let auth = accounts[1].key;
-            write_loader_v3_state(
-                &mut accounts[0].account.data,
-                &LoaderV3State::Buffer { authority: Some(auth) },
-            )
+            let authority = Some(accounts[1].key);
+            set_loader_state(&mut accounts[0], &LoaderV3State::Buffer { authority })?;
+            Ok(ALONE)
         }
         // 1: Write { offset: u32, bytes: Vec<u8> }
         1 => {
-            if data.len() < 16 || accounts.len() < 2 || !accounts[0].is_writable {
-                return Err(3u64 << 32);
+            let (offset, len) = ix_u32(4).zip(ix_u64(8)).ok_or(bad_ix.clone())?;
+            let bytes = usize::try_from(len)
+                .ok()
+                .and_then(|len| data[16..].get(..len))
+                .ok_or(bad_ix)?;
+            if accounts.len() < 2 {
+                return Err(ExecError::MissingAccount);
             }
-            let offset = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-            let len = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
-            if 16usize.saturating_add(len) > data.len() {
-                return Err(3u64 << 32);
+            let LoaderV3State::Buffer { authority } = loader_state(&accounts[0])? else {
+                return err(InvalidAccountData);
+            };
+            check_loader_authority(authority, &accounts[1])?;
+            loader_may_change_data(&accounts[0])?;
+            let start = LOADER_V3_BUFFER_META_SIZE.saturating_add(offset as usize);
+            match accounts[0].account.data.get_mut(start..start.saturating_add(bytes.len())) {
+                Some(place) => place.copy_from_slice(bytes),
+                None => return err(AccountDataTooSmall),
             }
-            let bytes = &data[16..16 + len];
-            match parse_loader_v3_state(&accounts[0].account.data)? {
-                LoaderV3State::Buffer { authority } => {
-                    let Some(auth) = authority else {
-                        return Err(14u64 << 32);
-                    };
-                    if auth != accounts[1].key {
-                        return Err(15u64 << 32);
-                    }
-                    if !accounts[1].is_signer {
-                        return Err(8u64 << 32);
-                    }
-                }
-                _ => return Err(4u64 << 32),
-            }
-            let start = LOADER_V3_BUFFER_META_SIZE.saturating_add(offset);
-            let end = start.saturating_add(bytes.len());
-            if end > accounts[0].account.data.len() {
-                return Err(10u64 << 32); // AccountDataTooSmall
-            }
-            accounts[0].account.data[start..end].copy_from_slice(bytes);
-            Ok(())
+            Ok(ALONE)
         }
         // 2: DeployWithMaxDataLen { max_data_len: u64 }
         2 => {
-            if data.len() < 12 || accounts.len() < 8 {
-                return Err(3u64 << 32);
+            let max_data_len = usize::try_from(ix_u64(4).ok_or(bad_ix)?).unwrap_or(usize::MAX);
+            if accounts.len() < 8 {
+                return Err(ExecError::MissingAccount);
             }
-            let max_data_len = u64::from_le_bytes(data[4..12].try_into().unwrap()) as usize;
-            let authority_key = accounts[7].key;
-            if !accounts[7].is_signer || !accounts[0].is_signer {
-                return Err(8u64 << 32);
-            }
-            if !accounts[0].is_writable || !accounts[1].is_writable || !accounts[2].is_writable {
-                return Err(2u64 << 32);
-            }
-            if !matches!(parse_loader_v3_state(&accounts[2].account.data)?, LoaderV3State::Uninitialized) {
-                return Err(6u64 << 32);
+            if !matches!(loader_state(&accounts[2])?, LoaderV3State::Uninitialized) {
+                return err(AccountAlreadyInitialized);
             }
             if accounts[2].account.data.len() < LOADER_V3_PROGRAM_SIZE {
-                return Err(10u64 << 32);
+                return err(AccountDataTooSmall);
             }
             if accounts[2].account.lamports < rent.minimum_balance(accounts[2].account.data.len()) {
-                return Err(24u64 << 32);
+                return err(AccountNotRentExempt); // Agave: ExecutableAccountNotRentExempt
             }
-            if !accounts[3].is_writable || accounts[3].account.owner != BPF_LOADER_UPGRADEABLE_ID {
-                return Err(2u64 << 32);
-            }
-            match parse_loader_v3_state(&accounts[3].account.data)? {
-                LoaderV3State::Buffer { authority } if authority == Some(authority_key) => {}
-                _ => return Err(15u64 << 32),
-            }
-            let buf_data_len = accounts[3]
-                .account
-                .data
-                .len()
-                .saturating_sub(LOADER_V3_BUFFER_META_SIZE);
-            if accounts[3].account.data.len() < LOADER_V3_BUFFER_META_SIZE || buf_data_len == 0 {
-                return Err(4u64 << 32);
-            }
-            if max_data_len < buf_data_len {
-                return Err(10u64 << 32);
+            let elf = checked_buffer(&accounts[3], &accounts[7])?;
+            if max_data_len < elf.len() {
+                return err(AccountDataTooSmall);
             }
             let pd_len = LOADER_V3_PROGRAMDATA_META_SIZE.saturating_add(max_data_len);
-            if (pd_len as u64) > MAX_PERMITTED_DATA_LENGTH {
-                return Err(2u64 << 32);
+            if pd_len as u64 > MAX_PERMITTED_DATA_LENGTH {
+                return err(InvalidArgument);
             }
-            let new_program_id = accounts[2].key;
-            let (derived_pd, _) =
-                find_program_address(&[&new_program_id], &BPF_LOADER_UPGRADEABLE_ID)
-                    .ok_or(2u64 << 32)?;
-            if derived_pd != accounts[1].key {
-                return Err(2u64 << 32);
+            let pd_key = accounts[1].key;
+            match find_program_address(&[&accounts[2].key], &BPF_LOADER_UPGRADEABLE_ID) {
+                Some((derived, _)) if derived == pd_key => {}
+                _ => return err(InvalidArgument),
             }
-            // Drain buffer lamports to payer
-            let buf_lamports = accounts[3].account.lamports;
-            accounts[0].account.lamports = accounts[0]
-                .account
-                .lamports
-                .checked_add(buf_lamports)
-                .ok_or(1u64)?;
-            accounts[3].account.lamports = 0;
-            // Create ProgramData account
-            let pd_lamports = rent.minimum_balance(pd_len).max(1);
-            sys_transfer_verified(accounts, 0, 1, pd_lamports).map_err(exec_error_to_code)?;
+            // The buffer pays the payer before the payer pays for the programdata account
+            let buffer_lamports = accounts[3].account.lamports;
+            loader_add_lamports(&mut accounts[0], buffer_lamports)?;
+            loader_set_lamports(&mut accounts[3], 0)?;
+            // The System Program's `CreateAccount`, called with the payer's signature
+            if !accounts[0].is_signer || !accounts[1].is_writable {
+                return Err(ExecError::PrivilegeEscalation);
+            }
+            let new = &accounts[1].account;
+            if new.lamports > 0 || !new.data.is_empty() || new.owner != SYSTEM_PROGRAM_ID {
+                return Err(ExecError::Custom(0)); // SystemError::AccountAlreadyInUse
+            }
+            sys_transfer_verified(accounts, 0, 1, rent.minimum_balance(pd_len).max(1))?;
             accounts[1].account.owner = BPF_LOADER_UPGRADEABLE_ID;
             accounts[1].account.data = vec![0u8; pd_len];
-            write_loader_v3_state(
-                &mut accounts[1].account.data,
-                &LoaderV3State::ProgramData {
-                    slot,
-                    authority: Some(authority_key),
-                },
-            )?;
-            let elf_bytes = accounts[3].account.data[LOADER_V3_BUFFER_META_SIZE..].to_vec();
-            accounts[1].account.data
-                [LOADER_V3_PROGRAMDATA_META_SIZE..LOADER_V3_PROGRAMDATA_META_SIZE + buf_data_len]
-                .copy_from_slice(&elf_bytes);
+            check_program(&elf)?;
+            let authority = Some(accounts[7].key);
+            set_loader_state(&mut accounts[1], &LoaderV3State::ProgramData { slot, authority })?;
+            accounts[1].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..][..elf.len()].copy_from_slice(&elf);
             accounts[3].account.data.truncate(LOADER_V3_BUFFER_META_SIZE);
-            // Initialize Program account
-            write_loader_v3_state(
-                &mut accounts[2].account.data,
-                &LoaderV3State::Program {
-                    programdata_address: derived_pd,
-                },
-            )?;
+            set_loader_state(&mut accounts[2], &LoaderV3State::Program { programdata_address: pd_key })?;
             accounts[2].account.executable = true;
-            Ok(())
+            Ok(WITH_CALL)
         }
         // 3: Upgrade
         3 => {
             if accounts.len() < 7 {
-                return Err(11u64 << 32);
+                return Err(ExecError::MissingAccount);
             }
-            let pd_key = accounts[0].key;
-            let authority_key = accounts[6].key;
-            if !accounts[0].is_writable
-                || !accounts[1].is_writable
-                || !accounts[3].is_writable
-                || accounts[1].account.owner != BPF_LOADER_UPGRADEABLE_ID
-            {
-                return Err(2u64 << 32);
+            if !accounts[1].is_writable {
+                return err(InvalidArgument);
             }
-            match parse_loader_v3_state(&accounts[1].account.data)? {
-                LoaderV3State::Program { programdata_address } if programdata_address == pd_key => {}
-                _ => return Err(2u64 << 32),
+            if accounts[1].account.owner != BPF_LOADER_UPGRADEABLE_ID {
+                return err(IncorrectProgramId);
             }
-            if !accounts[2].is_writable || accounts[2].account.owner != BPF_LOADER_UPGRADEABLE_ID {
-                return Err(2u64 << 32);
+            match loader_state(&accounts[1])? {
+                LoaderV3State::Program { programdata_address } if programdata_address == accounts[0].key => {}
+                LoaderV3State::Program { .. } => return err(InvalidArgument),
+                _ => return err(InvalidAccountData),
             }
-            match parse_loader_v3_state(&accounts[2].account.data)? {
-                LoaderV3State::Buffer { authority } => {
-                    if authority != Some(authority_key) {
-                        return Err(15u64 << 32);
-                    }
-                    if !accounts[6].is_signer {
-                        return Err(8u64 << 32);
-                    }
-                }
-                _ => return Err(2u64 << 32),
+            let elf = checked_buffer(&accounts[2], &accounts[6])?;
+            let pd_len = accounts[0].account.data.len();
+            if pd_len < LOADER_V3_PROGRAMDATA_META_SIZE.saturating_add(elf.len()) {
+                return err(AccountDataTooSmall);
             }
-            let buf_data_len = accounts[2]
-                .account
-                .data
-                .len()
-                .saturating_sub(LOADER_V3_BUFFER_META_SIZE);
-            if accounts[2].account.data.len() < LOADER_V3_BUFFER_META_SIZE || buf_data_len == 0 {
-                return Err(4u64 << 32);
-            }
-            let pd_required = rent.minimum_balance(accounts[0].account.data.len()).max(1);
-            if accounts[0].account.data.len()
-                < LOADER_V3_PROGRAMDATA_META_SIZE.saturating_add(buf_data_len)
-            {
-                return Err(10u64 << 32);
-            }
-            let total_lamports = accounts[0]
+            let required = rent.minimum_balance(pd_len).max(1);
+            let total = accounts[0]
                 .account
                 .lamports
                 .saturating_add(accounts[2].account.lamports);
-            if total_lamports < pd_required {
-                return Err(1);
+            if total < required {
+                return err(InsufficientFunds);
             }
-            match parse_loader_v3_state(&accounts[0].account.data)? {
-                LoaderV3State::ProgramData {
-                    slot: prev_slot,
-                    authority,
-                } => {
-                    if prev_slot == slot {
-                        return Err(2u64 << 32);
-                    }
-                    if authority.is_none() {
-                        return Err(14u64 << 32);
-                    }
-                    if authority != Some(authority_key) {
-                        return Err(15u64 << 32);
-                    }
-                }
-                _ => return Err(4u64 << 32),
+            match loader_state(&accounts[0])? {
+                LoaderV3State::ProgramData { slot: deployed, .. } if deployed == slot => return err(InvalidArgument),
+                LoaderV3State::ProgramData { authority, .. } => check_loader_authority(authority, &accounts[6])?,
+                _ => return err(InvalidAccountData),
             }
-            let elf_bytes = accounts[2].account.data[LOADER_V3_BUFFER_META_SIZE..].to_vec();
-            write_loader_v3_state(
-                &mut accounts[0].account.data,
-                &LoaderV3State::ProgramData {
-                    slot,
-                    authority: Some(authority_key),
-                },
-            )?;
-            let end = LOADER_V3_PROGRAMDATA_META_SIZE + buf_data_len;
-            accounts[0].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..end]
-                .copy_from_slice(&elf_bytes);
-            accounts[0].account.data[end..].fill(0);
-            let spill = total_lamports - pd_required;
-            accounts[3].account.lamports = accounts[3]
-                .account
-                .lamports
-                .checked_add(spill)
-                .ok_or(1u64)?;
-            accounts[2].account.lamports = 0;
-            accounts[0].account.lamports = pd_required;
+            check_program(&elf)?;
+            let authority = Some(accounts[6].key);
+            set_loader_state(&mut accounts[0], &LoaderV3State::ProgramData { slot, authority })?;
+            let (code, rest) = accounts[0].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..].split_at_mut(elf.len());
+            code.copy_from_slice(&elf);
+            rest.fill(0);
+            loader_add_lamports(&mut accounts[3], total - required)?;
+            loader_set_lamports(&mut accounts[2], 0)?;
+            loader_set_lamports(&mut accounts[0], required)?;
             accounts[2].account.data.truncate(LOADER_V3_BUFFER_META_SIZE);
-            Ok(())
+            Ok(ALONE)
         }
         // 4: SetAuthority / 7: SetAuthorityChecked
         4 | 7 => {
             let checked = disc == 7;
-            if accounts.len() < if checked { 3 } else { 2 } || !accounts[0].is_writable {
-                return Err(11u64 << 32);
+            if accounts.len() < if checked { 3 } else { 2 } {
+                return Err(ExecError::MissingAccount);
             }
-            let cur_auth = accounts[1].key;
-            let new_auth = accounts.get(2).map(|a| a.key);
-            if !accounts[1].is_signer {
-                return Err(8u64 << 32);
-            }
+            let new = accounts.get(2).map(|a| a.key);
+            let state = loader_state(&accounts[0])?;
+            let (held, next) = match state {
+                LoaderV3State::Buffer { .. } if new.is_none() => return err(IncorrectAuthority),
+                LoaderV3State::Buffer { authority } => (authority, LoaderV3State::Buffer { authority: new }),
+                LoaderV3State::ProgramData { slot, authority } => {
+                    (authority, LoaderV3State::ProgramData { slot, authority: new })
+                }
+                _ => return err(InvalidArgument),
+            };
+            check_loader_authority(held, &accounts[1])?;
             if checked && !accounts[2].is_signer {
-                return Err(8u64 << 32);
+                return err(MissingRequiredSignature);
             }
-            match parse_loader_v3_state(&accounts[0].account.data)? {
-                LoaderV3State::Buffer { authority } => {
-                    if new_auth.is_none() {
-                        return Err(15u64 << 32);
-                    }
-                    if authority.is_none() {
-                        return Err(14u64 << 32);
-                    }
-                    if authority != Some(cur_auth) {
-                        return Err(15u64 << 32);
-                    }
-                    write_loader_v3_state(
-                        &mut accounts[0].account.data,
-                        &LoaderV3State::Buffer { authority: new_auth },
-                    )
-                }
-                LoaderV3State::ProgramData {
-                    slot: pd_slot,
-                    authority,
-                } => {
-                    if authority.is_none() {
-                        return Err(14u64 << 32);
-                    }
-                    if authority != Some(cur_auth) {
-                        return Err(15u64 << 32);
-                    }
-                    write_loader_v3_state(
-                        &mut accounts[0].account.data,
-                        &LoaderV3State::ProgramData {
-                            slot: pd_slot,
-                            authority: new_auth,
-                        },
-                    )
-                }
-                _ => Err(2u64 << 32),
-            }
+            set_loader_state(&mut accounts[0], &next)?;
+            Ok(ALONE)
         }
         // 5: Close
         5 => {
-            if accounts.len() < 2
-                || accounts[0].key == accounts[1].key
-                || !accounts[0].is_writable
-                || !accounts[1].is_writable
-            {
-                return Err(2u64 << 32);
+            if accounts.len() < 2 {
+                return Err(ExecError::MissingAccount);
             }
-            let st = parse_loader_v3_state(&accounts[0].account.data)?;
-            match st {
-                LoaderV3State::Uninitialized => {}
+            if accounts[0].key == accounts[1].key {
+                return err(InvalidArgument);
+            }
+            let state = loader_state(&accounts[0])?;
+            loader_may_change_data(&accounts[0])?;
+            let authority = match state {
+                LoaderV3State::Uninitialized => None,
                 LoaderV3State::Buffer { authority } => {
                     if accounts.len() < 3 {
-                        return Err(11u64 << 32);
+                        return Err(ExecError::MissingAccount);
                     }
-                    let Some(auth) = authority else {
-                        return Err(14u64 << 32);
-                    };
-                    if auth != accounts[2].key || !accounts[2].is_signer {
-                        return Err(15u64 << 32);
-                    }
+                    Some(authority)
                 }
-                LoaderV3State::ProgramData {
-                    slot: pd_slot,
-                    authority,
-                } => {
+                LoaderV3State::ProgramData { slot: deployed, authority } => {
                     if accounts.len() < 4 {
-                        return Err(11u64 << 32);
+                        return Err(ExecError::MissingAccount);
                     }
-                    if !accounts[3].is_writable || accounts[3].account.owner != BPF_LOADER_UPGRADEABLE_ID {
-                        return Err(2u64 << 32);
+                    if !accounts[3].is_writable {
+                        return err(InvalidArgument);
                     }
-                    if pd_slot == slot {
-                        return Err(2u64 << 32);
+                    if accounts[3].account.owner != BPF_LOADER_UPGRADEABLE_ID {
+                        return err(IncorrectProgramId);
                     }
-                    match parse_loader_v3_state(&accounts[3].account.data)? {
-                        LoaderV3State::Program { programdata_address }
-                            if programdata_address == accounts[0].key => {}
-                        _ => return Err(2u64 << 32),
+                    if deployed == slot {
+                        return err(InvalidArgument);
                     }
-                    let Some(auth) = authority else {
-                        return Err(14u64 << 32);
-                    };
-                    if auth != accounts[2].key || !accounts[2].is_signer {
-                        return Err(15u64 << 32);
+                    match loader_state(&accounts[3])? {
+                        LoaderV3State::Program { programdata_address } if programdata_address == accounts[0].key => {}
+                        _ => return err(InvalidArgument),
                     }
+                    Some(authority)
                 }
-                _ => return Err(2u64 << 32),
+                LoaderV3State::Program { .. } => return err(InvalidArgument),
+            };
+            if let Some(held) = authority {
+                check_loader_authority(held, &accounts[2])?;
             }
             let lamports = accounts[0].account.lamports;
-            accounts[1].account.lamports = accounts[1]
-                .account
-                .lamports
-                .checked_add(lamports)
-                .ok_or(1u64)?;
-            accounts[0].account.lamports = 0;
+            loader_add_lamports(&mut accounts[1], lamports)?;
+            loader_set_lamports(&mut accounts[0], 0)?;
             accounts[0].account.data.resize(LOADER_V3_UNINIT_SIZE, 0);
-            write_loader_v3_state(&mut accounts[0].account.data, &LoaderV3State::Uninitialized)
+            set_loader_state(&mut accounts[0], &LoaderV3State::Uninitialized)?;
+            Ok(ALONE)
         }
         // 6: ExtendProgram { additional_bytes: u32 }
         6 => {
-            if data.len() < 8 || accounts.len() < 2 {
-                return Err(3u64 << 32);
+            let more = ix_u32(4).ok_or(bad_ix.clone())?;
+            if more == 0 {
+                return Err(bad_ix);
             }
-            let add_bytes = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-            if add_bytes == 0 {
-                return Err(3u64 << 32);
+            if accounts.is_empty() {
+                return Err(ExecError::MissingAccount);
             }
-            if !accounts[0].is_writable
-                || accounts[0].account.owner != BPF_LOADER_UPGRADEABLE_ID
-                || !accounts[1].is_writable
-                || accounts[1].account.owner != BPF_LOADER_UPGRADEABLE_ID
-            {
-                return Err(2u64 << 32);
+            if accounts[0].account.owner != BPF_LOADER_UPGRADEABLE_ID {
+                return err(InvalidAccountOwner);
             }
-            match parse_loader_v3_state(&accounts[1].account.data)? {
-                LoaderV3State::Program { programdata_address }
-                    if programdata_address == accounts[0].key => {}
-                _ => return Err(2u64 << 32),
+            if !accounts[0].is_writable {
+                return err(InvalidArgument);
             }
-            match parse_loader_v3_state(&accounts[0].account.data)? {
-                LoaderV3State::ProgramData { authority, .. } => {
-                    if authority.is_none() {
-                        return Err(14u64 << 32);
-                    }
-                }
-                _ => return Err(4u64 << 32),
+            if accounts.len() < 2 {
+                return Err(ExecError::MissingAccount);
             }
-            let new_len = accounts[0].account.data.len().saturating_add(add_bytes);
-            if (new_len as u64) > MAX_PERMITTED_DATA_LENGTH {
-                return Err(2u64 << 32);
+            if !accounts[1].is_writable {
+                return err(InvalidArgument);
             }
-            accounts[0].account.data.resize(new_len, 0);
+            if accounts[1].account.owner != BPF_LOADER_UPGRADEABLE_ID {
+                return err(InvalidAccountOwner);
+            }
+            match loader_state(&accounts[1])? {
+                LoaderV3State::Program { programdata_address } if programdata_address == accounts[0].key => {}
+                LoaderV3State::Program { .. } => return err(InvalidArgument),
+                _ => return err(InvalidAccountData),
+            }
+            let old_len = accounts[0].account.data.len();
+            let new_len = old_len.saturating_add(more as usize);
+            if new_len as u64 > MAX_PERMITTED_DATA_LENGTH {
+                return err(InvalidRealloc);
+            }
+            // SIMD-0431, active on mainnet: at least 10 KiB, or all the room that is left
+            if more < 10_240 && new_len as u64 != MAX_PERMITTED_DATA_LENGTH {
+                return err(InvalidArgument);
+            }
+            let authority = match loader_state(&accounts[0])? {
+                LoaderV3State::ProgramData { slot: deployed, .. } if deployed == slot => return err(InvalidArgument),
+                LoaderV3State::ProgramData { authority: None, .. } => return err(Immutable),
+                LoaderV3State::ProgramData { authority, .. } => authority,
+                _ => return err(InvalidAccountData),
+            };
             let required = rent
                 .minimum_balance(new_len)
                 .max(1)
                 .saturating_sub(accounts[0].account.lamports);
             if required > 0 {
-                if accounts.len() < 4 || !accounts[3].is_signer {
-                    return Err(8u64 << 32);
+                if accounts.len() < 4 {
+                    return Err(ExecError::MissingAccount);
                 }
-                sys_transfer_verified(accounts, 3, 0, required).map_err(exec_error_to_code)?;
+                // The System Program's `Transfer`, called with the payer's signature
+                if !accounts[3].is_signer || !accounts[3].is_writable {
+                    return Err(ExecError::PrivilegeEscalation);
+                }
+                sys_transfer_verified(accounts, 3, 0, required)?;
             }
-            Ok(())
+            accounts[0].account.data.resize(new_len, 0);
+            check_program(&accounts[0].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..])?;
+            set_loader_state(&mut accounts[0], &LoaderV3State::ProgramData { slot, authority })?;
+            Ok(if required > 0 { WITH_CALL } else { ALONE })
         }
-        _ => Err(3u64 << 32),
+        _ => Err(bad_ix),
     }
 }
 
