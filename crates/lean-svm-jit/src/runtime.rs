@@ -10,7 +10,7 @@ use crate::builtins::{
     BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID, INCINERATOR_ID,
     PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_ATA_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ELF,
     SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
-    SYSVAR_RENT_ID,
+    SYSVAR_OWNER_ID, SYSVAR_RENT_ID,
 };
 use crate::crypto::Sha256;
 use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
@@ -491,7 +491,7 @@ impl SvmEngine {
             RuntimeAccount {
                 lamports: 1,
                 data: self.clock.to_bytes().to_vec(),
-                owner: [0u8; 32],
+                owner: SYSVAR_OWNER_ID,
                 executable: false,
                 rent_epoch: 0,
             },
@@ -501,7 +501,7 @@ impl SvmEngine {
             RuntimeAccount {
                 lamports: 1,
                 data: self.rent.to_bytes().to_vec(),
-                owner: [0u8; 32],
+                owner: SYSVAR_OWNER_ID,
                 executable: false,
                 rent_epoch: 0,
             },
@@ -1053,7 +1053,7 @@ impl SvmEngine {
 #[cfg(feature = "litesvm-compat")]
 pub mod compat {
     use super::*;
-    use crate::builtins::{is_builtin_program, verify_ed25519_precompile};
+    use crate::builtins::{is_builtin_program, verify_ed25519_precompile, SYSVAR_INSTRUCTIONS_ID};
     use crate::transaction;
     use crate::builtins::SYSTEM_PROGRAM_ID;
     use solana_account::Account;
@@ -1299,8 +1299,7 @@ pub mod compat {
                 err,
                 meta: TransactionMetadata::default(),
             };
-            let transaction::Accounts { keys, writable } =
-                transaction::check_form(&tx, &self.engine).map_err(rejected)?;
+            let accounts = transaction::check_form(&tx, &self.engine).map_err(rejected)?;
             if self.sigverify {
                 transaction::verify_signatures(&tx).map_err(rejected)?;
             }
@@ -1314,6 +1313,14 @@ pub mod compat {
                 return Err(rejected(ExecError::AlreadyProcessed));
             }
             let fee = transaction::fee(&tx, &budget);
+            let instructions_at =
+                accounts.keys.iter().position(|k| k.to_bytes() == SYSVAR_INSTRUCTIONS_ID);
+            let instructions_data = match instructions_at {
+                Some(_) => transaction::instructions_sysvar(msg, &accounts)
+                    .ok_or_else(|| rejected(ExecError::SanitizeFailure))?,
+                None => Vec::new(),
+            };
+            let transaction::Accounts { keys, writable } = accounts;
             let payer_key = keys[0].to_bytes();
 
             // Snapshot accounts for atomic rollback on instruction error or simulation
@@ -1329,6 +1336,13 @@ pub mod compat {
                     (*k, acc)
                 })
                 .collect();
+            if let Some(at) = instructions_at {
+                working[at].1 = RuntimeAccount {
+                    data: instructions_data,
+                    owner: SYSVAR_OWNER_ID,
+                    ..Default::default()
+                };
+            }
 
             if working[0].1.lamports < fee {
                 return Err(FailedTransactionMetadata {
@@ -1406,7 +1420,12 @@ pub mod compat {
                 self.history.push_back(signature);
             }
 
-            for ci in compiled_ixs {
+            for (index, ci) in compiled_ixs.iter().enumerate() {
+                if let Some(at) = instructions_at {
+                    let data = &mut working[at].1.data;
+                    let end = data.len() - 2;
+                    data[end..].copy_from_slice(&(index as u16).to_le_bytes());
+                }
                 let prog_id = keys[ci.program_id_index as usize].to_bytes();
                 let mut ix_accs: Vec<InvokeAccount> = ci
                     .accounts
@@ -1531,6 +1550,10 @@ pub mod compat {
 
             if commit {
                 for (k, acc) in working {
+                    // The Instructions sysvar is of this transaction only.
+                    if k.to_bytes() == SYSVAR_INSTRUCTIONS_ID {
+                        continue;
+                    }
                     self.store_account(k.to_bytes(), acc);
                 }
             }

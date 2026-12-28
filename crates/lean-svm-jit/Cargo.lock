@@ -1392,6 +1392,7 @@ name = "lean-svm-jit"
 version = "0.1.0"
 dependencies = [
  "agave-feature-set",
+ "agave-reserved-account-keys",
  "litesvm",
  "solana-account",
  "solana-address 2.7.0",
