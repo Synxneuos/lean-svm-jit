@@ -8,10 +8,10 @@
 //! - SPL Token-2022 Program (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`): `spl_token_2022.so`
 //! - Associated Token Account Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`): `spl_associated_token_account.so`
 
-use crate::sbpf::{parse_elf, verify_loaded_elf};
 use crate::crypto::{create_program_address, ed25519_verify, find_program_address, Sha256};
 use crate::memory::InvokeAccount;
 use crate::runtime::{BuiltinError, ExecError};
+use crate::sbpf::{parse_elf, verify_loaded_elf};
 use crate::syscalls::RentData;
 
 pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
