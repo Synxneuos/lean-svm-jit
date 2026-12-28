@@ -96,3 +96,11 @@ required-features = ["litesvm-compat"]
 [[test]]
 name = "transaction_checks"
 required-features = ["litesvm-compat"]
+
+[[test]]
+name = "loader_diff"
+required-features = ["litesvm-compat"]
+
+[[test]]
+name = "lookup_tables"
+required-features = ["litesvm-compat"]
