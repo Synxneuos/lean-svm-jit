@@ -93,6 +93,11 @@ pub enum ExecError {
     AlreadyProcessed,
     SanitizeFailure,
     AccountLoadedTwice,
+    TooManyAccountLocks,
+    AddressLookupTableNotFound,
+    InvalidAddressLookupTableOwner,
+    InvalidAddressLookupTableData,
+    InvalidAddressLookupTableIndex,
     DuplicateInstruction(u8),
     InvalidProgramForExecution,
     InvalidLoadedAccountsDataSizeLimit,
@@ -1048,7 +1053,7 @@ impl SvmEngine {
 #[cfg(feature = "litesvm-compat")]
 pub mod compat {
     use super::*;
-    use crate::builtins::is_builtin_program;
+    use crate::builtins::{is_builtin_program, verify_ed25519_precompile};
     use crate::transaction;
     use crate::builtins::SYSTEM_PROGRAM_ID;
     use solana_account::Account;
@@ -1294,7 +1299,8 @@ pub mod compat {
                 err,
                 meta: TransactionMetadata::default(),
             };
-            transaction::check_form(&tx).map_err(rejected)?;
+            let transaction::Accounts { keys, writable } =
+                transaction::check_form(&tx, &self.engine).map_err(rejected)?;
             if self.sigverify {
                 transaction::verify_signatures(&tx).map_err(rejected)?;
             }
@@ -1302,7 +1308,6 @@ pub mod compat {
                 transaction::check_blockhash(&tx, &self.engine).map_err(rejected)?;
             }
             let msg = &tx.message;
-            let keys: &[Address] = msg.static_account_keys();
             let budget = transaction::compute_budget(&tx).map_err(rejected)?;
             let signature = <[u8; 64]>::from(tx.signatures[0]);
             if self.sigverify && self.history.contains(&signature) {
@@ -1411,24 +1416,29 @@ pub mod compat {
                         InvokeAccount {
                             key: keys[i].to_bytes(),
                             is_signer: msg.is_signer(i),
-                            is_writable: msg.is_maybe_writable_with_reserved_addresses(
-                                i,
-                                None::<&std::collections::HashSet<Address>>,
-                            ),
+                            is_writable: writable[i],
                             account: working[i].1.clone(),
                         }
                     })
                     .collect();
 
-                let res = self.engine.invoke_instruction(
-                    &prog_id,
-                    &ci.data,
-                    &mut ix_accs,
-                    &mut cu_remaining,
-                    &mut logs,
-                    &mut return_data,
-                    1,
-                );
+                let res = if prog_id == ED25519_PROGRAM_ID {
+                    // Like on mainnet a bad signature fails the instruction, so the fee is paid.
+                    return_data.1.clear();
+                    let datas: Vec<&[u8]> = compiled_ixs.iter().map(|ix| &ix.data[..]).collect();
+                    verify_ed25519_precompile(&ci.data, &datas)
+                        .map_err(ExecError::from_program_return)
+                } else {
+                    self.engine.invoke_instruction(
+                        &prog_id,
+                        &ci.data,
+                        &mut ix_accs,
+                        &mut cu_remaining,
+                        &mut logs,
+                        &mut return_data,
+                        1,
+                    )
+                };
 
                 match res {
                     Ok(()) => {
@@ -1481,11 +1491,7 @@ pub mod compat {
             // (exempting the Solana incinerator). On violation, roll back account mutations while
             // preserving fee withdrawal (when `commit`), logs, and compute units consumed.
             for (idx, (key, acc)) in working.iter().enumerate() {
-                let is_writable = msg.is_maybe_writable_with_reserved_addresses(
-                    idx,
-                    None::<&std::collections::HashSet<Address>>,
-                );
-                if !is_writable {
+                if !writable[idx] {
                     continue;
                 }
                 let post_rent = pre_rent_states[idx].post_exec_rent_state(
