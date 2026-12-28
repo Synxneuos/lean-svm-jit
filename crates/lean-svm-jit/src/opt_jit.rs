@@ -1509,14 +1509,6 @@ fn compile_block_opt<A: BodyAddrLookup + ?Sized>(
                 eager_mode,
             );
         }
-    } else if eager_mode && blk.end_pc >= prog.num_slots {
-        match prog.insns[blk.end_pc - 1] {
-            Some(SbpfInsn::Ja { .. })
-            | Some(SbpfInsn::Exit)
-            | Some(SbpfInsn::CallImm { .. })
-            | Some(SbpfInsn::CallReg { .. }) => {}
-            _ => e.jmp(LBL_TRAP_OVERRUN),
-        }
     }
 }
 
@@ -3046,14 +3038,17 @@ pub(crate) fn compile_program_opt(prog: &VerifiedProgram) -> crate::jit::Assembl
     const EMPTY_ADDRS: &[u64] = &[];
     for i in 0..n_blks {
         let blk = prog.blocks[i];
-        let next_pc = prog.blocks.get(i + 1).map(|b| b.start_pc);
-        compile_block_opt(prog, blk, 0, &[], next_pc, EMPTY_ADDRS, false, true, &mut e);
+        let next_pc = prog.blocks.get(i + 1).map_or(prog.num_slots, |b| b.start_pc);
+        compile_block_opt(prog, blk, 0, &[], Some(next_pc), EMPTY_ADDRS, false, true, &mut e);
     }
+    // Where a program gets that runs past its last instruction.
+    e.label(LBL_EAGER_BASE + prog.num_slots);
+    e.jmp(LBL_TRAP_OVERRUN);
     emit_miss_stubs_and_epilogue(&mut e);
 
     let local_count = e.next_lbl.saturating_sub(LBL_LOCAL_BASE);
     let mut global_offs = [0usize; 10];
-    let mut pc_offsets = vec![None; prog.num_slots];
+    let mut pc_offsets = vec![None; prog.num_slots + 1];
     let mut local_offs = vec![0usize; local_count];
 
     let mut pos = 0usize;
@@ -3065,10 +3060,7 @@ pub(crate) fn compile_program_opt(prog: &VerifiedProgram) -> crate::jit::Assembl
                 } else if id >= LBL_LOCAL_BASE {
                     local_offs[id - LBL_LOCAL_BASE] = pos;
                 } else if id >= LBL_EAGER_BASE {
-                    let pc = id - LBL_EAGER_BASE;
-                    if pc < prog.num_slots {
-                        pc_offsets[pc] = Some(pos);
-                    }
+                    pc_offsets[id - LBL_EAGER_BASE] = Some(pos);
                 }
             }
             _ => pos += item.byte_len(),
@@ -3082,9 +3074,9 @@ pub(crate) fn compile_program_opt(prog: &VerifiedProgram) -> crate::jit::Assembl
             local_offs[id - LBL_LOCAL_BASE]
         } else if id >= LBL_EAGER_BASE {
             let pc = id - LBL_EAGER_BASE;
-            pc_offsets.get(pc).and_then(|&o| o).unwrap_or(0)
+            pc_offsets[pc].unwrap_or_else(|| panic!("no block starts at {pc}"))
         } else {
-            0
+            unreachable!("not a label of eager mode: {id}")
         }
     };
 
@@ -3125,6 +3117,7 @@ pub(crate) fn compile_program_opt(prog: &VerifiedProgram) -> crate::jit::Assembl
             | OptItem::JccPatchable { .. } => unreachable!("not emitted in eager mode"),
         }
     }
+    pc_offsets.truncate(prog.num_slots);
     crate::jit::AssembledCode { bytes, pc_offsets }
 }
 
