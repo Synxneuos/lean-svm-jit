@@ -25,7 +25,6 @@ const SECP256K1_PROGRAM_ID: [u8; 32] =
 const SECP256R1_PROGRAM_ID: [u8; 32] =
     solana_address::Address::from_str_const("Secp256r1SigVerify1111111111111111111111111").to_bytes();
 
-const NONCE_LEN: usize = 80;
 const MIN_HEAP: u32 = 32 * 1024;
 const MAX_HEAP: u32 = 256 * 1024;
 const MAX_ACCOUNT_LOCKS: usize = 64;
@@ -178,6 +177,8 @@ fn advanced_nonce(
         });
     advances.then_some(key)
 }
+
+const NONCE_LEN: usize = 80;
 
 /// Agave `validate_fee_payer`: only a wallet and a nonce account can pay a fee, and a nonce account keeps its rent.
 pub(crate) fn check_fee_payer(

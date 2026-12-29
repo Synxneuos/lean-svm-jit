@@ -1097,7 +1097,7 @@ impl SvmEngine {
 #[cfg(feature = "litesvm-compat")]
 pub mod compat {
     use super::*;
-    use crate::builtins::{advance_nonce, is_builtin_program, verify_ed25519_precompile};
+    use crate::builtins::{is_builtin_program, verify_ed25519_precompile};
     use crate::transaction;
     use crate::builtins::SYSTEM_PROGRAM_ID;
     use solana_account::Account;
@@ -1266,7 +1266,7 @@ pub mod compat {
                 self.store_account(payer_key, payer);
             }
             if let Some(account) = nonce.and_then(|key| self.engine.accounts.get_mut(&key)) {
-                advance_nonce(&mut account.data, &self.engine.blockhash);
+                crate::builtins::advance_nonce(&mut account.data, &self.engine.blockhash);
             }
         }
 
