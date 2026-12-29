@@ -350,14 +350,14 @@ pub struct SvmEngine {
     pub check_sigverify: bool,
     /// SIMD-0392 (`relax_post_exec_min_balance_check`), active by default on mainnet / Agave 4.x.
     pub relax_post_exec_min_balance_check: bool,
+    /// Programs that this transaction deployed, upgraded, extended or closed.
+    changed_programs: Vec<[u8; 32]>,
     custom_spl_token: bool,
     custom_spl_token_2022: bool,
     custom_ata: bool,
     stack_pool: Vec<Vec<u8>>,
     heap_pool: Vec<Vec<u8>>,
     input_pool: Vec<Vec<u8>>,
-    /// Programs that this transaction deployed, upgraded, extended or closed.
-    changed_programs: Vec<[u8; 32]>,
 }
 
 impl Default for SvmEngine {
@@ -380,13 +380,13 @@ impl SvmEngine {
             heap_size: DEFAULT_HEAP_SIZE,
             check_sigverify: false,
             relax_post_exec_min_balance_check: true,
+            changed_programs: Vec::new(),
             custom_spl_token: false,
             custom_spl_token_2022: false,
             custom_ata: false,
             stack_pool: Vec::new(),
             heap_pool: Vec::new(),
             input_pool: Vec::new(),
-            changed_programs: Vec::new(),
         };
         engine.blockhash = Sha256::hash_slices(&[b"lean-svm-jit-genesis-blockhash"]);
         engine.sync_sysvar_accounts();
