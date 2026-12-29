@@ -455,7 +455,21 @@ fn write_nonce_state(
     if account.account.owner != SYSTEM_PROGRAM_ID {
         return Err(ExecError::ExternalAccountDataModified);
     }
-    let data = &mut account.account.data;
+    write_nonce(&mut account.account.data, initialized)
+}
+
+/// What the nonce account of a failed transaction gets, so that the transaction cannot run again.
+pub(crate) fn advance_nonce(data: &mut [u8], blockhash: &[u8; 32]) {
+    if let Ok((_, Some((authority, ..)))) = parse_nonce_state(data) {
+        let next = durable_nonce_from_blockhash(blockhash);
+        let _ = write_nonce(data, Some((authority, next, DEFAULT_LAMPORTS_PER_SIGNATURE)));
+    }
+}
+
+fn write_nonce(
+    data: &mut [u8],
+    initialized: Option<([u8; 32], [u8; 32], u64)>,
+) -> Result<(), ExecError> {
     match initialized {
         None => {
             if data.len() < 8 {
@@ -1299,6 +1313,38 @@ fn parse_loader_v3_state(data: &[u8]) -> Result<LoaderV3State, u64> {
         }
         _ => Err(4u64 << 32),
     }
+}
+
+/// The programdata account of a program account.
+pub(crate) fn programdata_of(program: &crate::memory::RuntimeAccount) -> Option<[u8; 32]> {
+    match parse_loader_v3_state(&program.data) {
+        Ok(LoaderV3State::Program { programdata_address }) if program.owner == BPF_LOADER_UPGRADEABLE_ID => {
+            Some(programdata_address)
+        }
+        _ => None,
+    }
+}
+
+/// The code in a programdata account.
+pub(crate) fn program_code(programdata: &crate::memory::RuntimeAccount) -> Option<&[u8]> {
+    match parse_loader_v3_state(&programdata.data) {
+        Ok(LoaderV3State::ProgramData { .. }) if programdata.owner == BPF_LOADER_UPGRADEABLE_ID => {
+            programdata.data.get(LOADER_V3_PROGRAMDATA_META_SIZE..)
+        }
+        _ => None,
+    }
+}
+
+/// The program that a loader instruction which has succeeded deployed, upgraded, closed or extended.
+pub(crate) fn changed_program(accounts: &[InvokeAccount], data: &[u8]) -> Option<[u8; 32]> {
+    let (programdata, program) = match data.first()? {
+        2 => (1, 2),
+        3 | 6 => (0, 1),
+        5 => (0, 3),
+        _ => return None,
+    };
+    let program = accounts.get(program)?;
+    (programdata_of(&program.account)? == accounts[programdata].key).then_some(program.key)
 }
 
 fn write_loader_v3_state(data: &mut [u8], st: &LoaderV3State) -> Result<(), u64> {
