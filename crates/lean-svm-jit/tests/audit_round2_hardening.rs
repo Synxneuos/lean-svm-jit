@@ -687,7 +687,14 @@ fn test_audit_r2_7_poseidon_error_codes_match_agave() {
     // error to r0 = 1 and aborts on bad parameters, matching Agave v4.
     assert_eq!(poseidon_bn254_x5(true, &[]).unwrap_err(), 3);
     assert_eq!(poseidon_bn254_x5(true, &[&[]]).unwrap_err(), 4);
-    assert_eq!(poseidon_bn254_x5(true, &[&[0u8; 33]]).unwrap_err(), 5);
+    // Only 32 bytes are an input, as in `light-poseidon` 0.4.1: a shorter one is not filled with zeros.
+    for big_endian in [true, false] {
+        for len in (1..32).chain([33]) {
+            assert_eq!(poseidon_bn254_x5(big_endian, &[&vec![5; len]]), Err(5), "{len} bytes");
+            assert_eq!(poseidon_bn254_x5(big_endian, &[&[1; 32], &vec![5; len]]), Err(5), "{len} bytes");
+        }
+        assert!(poseidon_bn254_x5(big_endian, &[&[5; 32]]).is_ok());
+    }
     assert_eq!(poseidon_bn254_x5(true, &[&[0xffu8; 32]]).unwrap_err(), 7);
     assert_eq!(poseidon_bn254_x5(false, &[&[0xffu8; 32]]).unwrap_err(), 7);
 }
@@ -986,8 +993,8 @@ fn test_audit_r2_agave_conformance_poseidon_and_curve_output_order() {
         assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
         assert_eq!(ctx.regs[0], 1, "empty poseidon input must collapse to r0=1");
     }
-    {
-        heap[8..16].copy_from_slice(&33u64.to_le_bytes());
+    for len in [31u64, 33] {
+        heap[8..16].copy_from_slice(&len.to_le_bytes());
         let mut ctx = make_ctx(&mut heap, &ro, &mut state);
         ctx.syscall_hash = h.sol_poseidon as u64;
         ctx.regs[1] = 0;
@@ -996,7 +1003,7 @@ fn test_audit_r2_agave_conformance_poseidon_and_curve_output_order() {
         ctx.regs[4] = 1;
         ctx.regs[5] = MM_HEAP_START + 512;
         assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
-        assert_eq!(ctx.regs[0], 1, "poseidon input longer than 32 bytes must collapse to r0=1");
+        assert_eq!(ctx.regs[0], 1, "poseidon input of {len} bytes must collapse to r0=1");
     }
     {
         heap[8..16].copy_from_slice(&32u64.to_le_bytes());
