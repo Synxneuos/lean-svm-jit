@@ -1391,10 +1391,6 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if !consume_cu(ctx, 946) {
             return 1;
         }
-        if state.stack_height >= 5 {
-            ctx.exit_code = ExitCode::CallDepthExceeded as u32;
-            return 1;
-        }
         let (callee_pid, ix_data, cpi_metas) = if hash == h.sol_invoke_signed_c {
             // SolInstruction (C ABI, 40 bytes):
             //   0..8: program_id_addr, 8..16: accounts_addr, 16..24: accounts_len,

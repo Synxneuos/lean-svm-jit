@@ -90,5 +90,9 @@ name = "agave_runtime_parity"
 required-features = ["litesvm-compat"]
 
 [[test]]
+name = "reentrancy"
+required-features = ["litesvm-compat"]
+
+[[test]]
 name = "transaction_checks"
 required-features = ["litesvm-compat"]
