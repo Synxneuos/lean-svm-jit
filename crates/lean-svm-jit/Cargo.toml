@@ -78,6 +78,10 @@ name = "replay_1000_blocks"
 required-features = ["litesvm-compat"]
 
 [[test]]
+name = "transaction_effects"
+required-features = ["litesvm-compat"]
+
+[[test]]
 name = "system_ata_litesvm_diff"
 required-features = ["litesvm-compat"]
 
@@ -91,10 +95,6 @@ required-features = ["litesvm-compat"]
 
 [[test]]
 name = "transaction_checks"
-required-features = ["litesvm-compat"]
-
-[[test]]
-name = "transaction_effects"
 required-features = ["litesvm-compat"]
 
 [[test]]
