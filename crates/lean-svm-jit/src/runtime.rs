@@ -62,6 +62,9 @@ pub enum BuiltinError {
     IncorrectAuthority = 26,
 }
 
+/// How deep instructions can nest, the top-level one included.
+const MAX_INSTRUCTION_STACK_DEPTH: usize = 5;
+
 /// Instruction execution error (maps cleanly to Solana `TransactionError` / `InstructionError`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecError {
@@ -78,6 +81,7 @@ pub enum ExecError {
     ExecutionOverrun,
     SyscallAbort,
     PrivilegeEscalation,
+    ReentrancyNotAllowed,
     ModifiedProgramId,
     ExternalAccountLamportSpend,
     ExternalAccountDataModified,
@@ -352,6 +356,8 @@ pub struct SvmEngine {
     stack_pool: Vec<Vec<u8>>,
     heap_pool: Vec<Vec<u8>>,
     input_pool: Vec<Vec<u8>>,
+    /// The program of each running instruction, the top-level one first.
+    running: Vec<[u8; 32]>,
 }
 
 impl Default for SvmEngine {
@@ -380,6 +386,7 @@ impl SvmEngine {
             stack_pool: Vec::new(),
             heap_pool: Vec::new(),
             input_pool: Vec::new(),
+            running: Vec::new(),
         };
         engine.blockhash = Sha256::hash_slices(&[b"lean-svm-jit-genesis-blockhash"]);
         engine.sync_sysvar_accounts();
@@ -604,6 +611,16 @@ impl SvmEngine {
         return_data: &mut ([u8; 32], Vec<u8>),
         stack_height: usize,
     ) -> Result<(), ExecError> {
+        // Agave `InvokeContext::push`: a program can call itself, but not one that waits for its own
+        // call to return. What is at this level or below it is left from calls that have ended.
+        self.running.truncate(stack_height.saturating_sub(1));
+        if self.running.last() != Some(program_id) && self.running.contains(program_id) {
+            return Err(ExecError::ReentrancyNotAllowed);
+        }
+        if stack_height > MAX_INSTRUCTION_STACK_DEPTH {
+            return Err(ExecError::CallDepthExceeded);
+        }
+        self.running.push(*program_id);
         // Solana clears return data at the start of every instruction / CPI invocation
         return_data.1.clear();
         // Built-in programs (System, ComputeBudget, Token-2022/ATA fallbacks) when no ELF is deployed.
