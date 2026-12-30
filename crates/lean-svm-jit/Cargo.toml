@@ -32,6 +32,7 @@ solana-transaction = { version = "4", optional = true }
 litesvm = "0.18.2"
 solana-keypair = "3"
 agave-feature-set = "4.3"
+agave-reserved-account-keys = { version = "4.3", features = ["agave-unstable-api"] }
 
 [[test]]
 name = "diff_fuzz_litesvm"
@@ -74,6 +75,10 @@ name = "rent_state_diff"
 required-features = ["litesvm-compat"]
 
 [[test]]
+name = "instructions_sysvar"
+required-features = ["litesvm-compat"]
+
+[[test]]
 name = "replay_1000_blocks"
 required-features = ["litesvm-compat"]
 
@@ -91,4 +96,12 @@ required-features = ["litesvm-compat"]
 
 [[test]]
 name = "transaction_checks"
+required-features = ["litesvm-compat"]
+
+[[test]]
+name = "loader_diff"
+required-features = ["litesvm-compat"]
+
+[[test]]
+name = "lookup_tables"
 required-features = ["litesvm-compat"]

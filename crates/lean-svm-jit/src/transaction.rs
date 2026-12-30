@@ -14,6 +14,7 @@ use solana_message::v0::{LoadedAddresses, LoadedMessage, MessageAddressTableLook
 use solana_message::VersionedMessage;
 use solana_transaction::versioned::VersionedTransaction;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 /// Executed transactions remembered for the replay check (`litesvm`'s default).
 pub(crate) const HISTORY_CAPACITY: usize = 32;
@@ -22,6 +23,45 @@ const SECP256K1_PROGRAM_ID: [u8; 32] =
     solana_address::Address::from_str_const("KeccakSecp256k11111111111111111111111111111").to_bytes();
 const SECP256R1_PROGRAM_ID: [u8; 32] =
     solana_address::Address::from_str_const("Secp256r1SigVerify1111111111111111111111111").to_bytes();
+
+/// Accounts that no transaction can write, whatever its message says (`agave-reserved-account-keys`).
+static RESERVED: LazyLock<HashSet<Address>> = LazyLock::new(|| {
+    [
+        "AddressLookupTab1e1111111111111111111111111",
+        "BPFLoader2111111111111111111111111111111111",
+        "BPFLoader1111111111111111111111111111111111",
+        "BPFLoaderUpgradeab1e11111111111111111111111",
+        "ComputeBudget111111111111111111111111111111",
+        "Config1111111111111111111111111111111111111",
+        "Ed25519SigVerify111111111111111111111111111",
+        "Feature111111111111111111111111111111111111",
+        "LoaderV411111111111111111111111111111111111",
+        "KeccakSecp256k11111111111111111111111111111",
+        "Secp256r1SigVerify1111111111111111111111111",
+        "StakeConfig11111111111111111111111111111111",
+        "Stake11111111111111111111111111111111111111",
+        "11111111111111111111111111111111",
+        "Vote111111111111111111111111111111111111111",
+        "ZkE1Gama1Proof11111111111111111111111111111",
+        "ZkTokenProof1111111111111111111111111111111",
+        "SysvarC1ock11111111111111111111111111111111",
+        "SysvarEpochRewards1111111111111111111111111",
+        "SysvarEpochSchedu1e111111111111111111111111",
+        "SysvarFees111111111111111111111111111111111",
+        "Sysvar1nstructions1111111111111111111111111",
+        "SysvarLastRestartS1ot1111111111111111111111",
+        "SysvarRecentB1ockHashes11111111111111111111",
+        "SysvarRent111111111111111111111111111111111",
+        "SysvarRewards111111111111111111111111111111",
+        "SysvarS1otHashes111111111111111111111111111",
+        "SysvarS1otHistory11111111111111111111111111",
+        "SysvarStakeHistory1111111111111111111111111",
+        "NativeLoader1111111111111111111111111111111",
+        "Sysvar1111111111111111111111111111111111111",
+    ]
+    .map(Address::from_str_const)
+    .into()
+});
 
 const MIN_HEAP: u32 = 32 * 1024;
 const MAX_HEAP: u32 = 256 * 1024;
@@ -56,7 +96,7 @@ pub(crate) fn check_form(
                 .iter()
                 .map(|lookup| look_up(lookup, engine))
                 .collect::<Result<LoadedAddresses, _>>()?;
-            let message = LoadedMessage::new_borrowed(message, &loaded, &HashSet::new());
+            let message = LoadedMessage::new_borrowed(message, &loaded, &RESERVED);
             let keys: Vec<Address> = message.account_keys().iter().copied().collect();
             let writable = (0..keys.len()).map(|i| message.is_writable(i)).collect();
             Accounts { keys, writable }
@@ -64,9 +104,7 @@ pub(crate) fn check_form(
         message => {
             let keys = message.static_account_keys().to_vec();
             let writable = (0..keys.len())
-                .map(|i| {
-                    message.is_maybe_writable_with_reserved_addresses(i, None::<&HashSet<Address>>)
-                })
+                .map(|i| message.is_maybe_writable_with_reserved_addresses(i, Some(&*RESERVED)))
                 .collect();
             Accounts { keys, writable }
         }
@@ -105,6 +143,34 @@ fn look_up(
         writable: pick(&lookup.writable_indexes)?,
         readonly: pick(&lookup.readonly_indexes)?,
     })
+}
+
+/// What the Instructions sysvar holds while `message` runs. The last two bytes are the index of the
+/// running instruction, here 0. `None` if an instruction starts beyond what a `u16` can name.
+pub(crate) fn instructions_sysvar(message: &VersionedMessage, accounts: &Accounts) -> Option<Vec<u8>> {
+    const SIGNER: u8 = 1;
+    const WRITABLE: u8 = 2;
+    let instructions = message.instructions();
+    let mut starts = Vec::with_capacity(instructions.len());
+    let mut bodies = Vec::new();
+    for ix in instructions {
+        starts.push(u16::try_from(2 + 2 * instructions.len() + bodies.len()).ok()?);
+        bodies.extend((ix.accounts.len() as u16).to_le_bytes());
+        for i in ix.accounts.iter().map(|&i| i as usize) {
+            let signer = if message.is_signer(i) { SIGNER } else { 0 };
+            let writable = if accounts.writable[i] { WRITABLE } else { 0 };
+            bodies.push(signer | writable);
+            bodies.extend(accounts.keys[i].to_bytes());
+        }
+        bodies.extend(accounts.keys[ix.program_id_index as usize].to_bytes());
+        bodies.extend((ix.data.len() as u16).to_le_bytes());
+        bodies.extend(&ix.data);
+    }
+    let mut data = (instructions.len() as u16).to_le_bytes().to_vec();
+    data.extend(starts.into_iter().flat_map(u16::to_le_bytes));
+    data.append(&mut bodies);
+    data.extend([0, 0]);
+    Some(data)
 }
 
 pub(crate) fn verify_signatures(tx: &VersionedTransaction) -> Result<(), ExecError> {
@@ -250,4 +316,13 @@ pub(crate) fn fee(tx: &VersionedTransaction, budget: &Budget) -> u64 {
     (tx.signatures.len() as u64 + precompile_signatures)
         .saturating_mul(DEFAULT_FEE_PER_SIG)
         .saturating_add(u64::try_from(priority).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reserved_accounts_are_those_of_agave() {
+        let agave = agave_reserved_account_keys::ReservedAccountKeys::default();
+        assert_eq!(*super::RESERVED, agave.active);
+    }
 }
