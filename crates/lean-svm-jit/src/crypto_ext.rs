@@ -542,23 +542,12 @@ pub fn poseidon_bn254_x5(big_endian: bool, inputs: &[&[u8]]) -> Result<[u8; 32],
         if inp.is_empty() {
             return Err(4); // EmptyInput
         }
-        if inp.len() > 32 {
+        // A shorter input is not padded, or it would have the hash of its padded form.
+        let Ok(bytes) = <&[u8; 32]>::try_from(*inp) else {
             return Err(5); // InvalidInputLength
-        }
-        let mut buf = [0u8; 32];
-        if big_endian {
-            buf[32 - inp.len()..].copy_from_slice(inp);
-            let Some(f) = BnFr::from_u256(U256::from_be_bytes(&buf)) else {
-                return Err(7); // InputLargerThanModulus
-            };
-            state[idx + 1] = f;
-        } else {
-            buf[..inp.len()].copy_from_slice(inp);
-            let Some(f) = BnFr::from_u256(U256::from_le_bytes(&buf)) else {
-                return Err(7); // InputLargerThanModulus
-            };
-            state[idx + 1] = f;
-        }
+        };
+        let value = if big_endian { U256::from_be_bytes(bytes) } else { U256::from_le_bytes(bytes) };
+        state[idx + 1] = BnFr::from_u256(value).ok_or(7u64)?; // InputLargerThanModulus
     }
 
     let half_full = 4usize;
