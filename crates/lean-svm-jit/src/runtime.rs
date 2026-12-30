@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::builtins::{
-    execute_builtin_typed, is_builtin_program, ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ATA_PROGRAM_ID,
+    changed_program, execute_builtin_typed, is_builtin_program, program_code, programdata_of, ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ATA_PROGRAM_ID,
     BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID, INCINERATOR_ID,
     PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_ATA_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ELF,
     SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
@@ -69,6 +69,8 @@ const MAX_INSTRUCTION_STACK_DEPTH: usize = 5;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecError {
     ProgramNotFound,
+    /// A program that was closed, or changed by this transaction.
+    UnsupportedProgramId,
     InvalidProgram(VerifyError),
     Custom(u64),
     Builtin(BuiltinError),
@@ -90,6 +92,8 @@ pub enum ExecError {
     MissingAccount,
     CopyOverlapping,
     RuntimeViolation(&'static str),
+    AccountNotFound,
+    InvalidAccountForFee,
     InsufficientFundsForFee,
     InsufficientFundsForRent { account_index: u8 },
     BlockhashNotFound,
@@ -350,6 +354,8 @@ pub struct SvmEngine {
     pub check_sigverify: bool,
     /// SIMD-0392 (`relax_post_exec_min_balance_check`), active by default on mainnet / Agave 4.x.
     pub relax_post_exec_min_balance_check: bool,
+    /// Programs that this transaction deployed, upgraded, extended or closed.
+    changed_programs: Vec<[u8; 32]>,
     custom_spl_token: bool,
     custom_spl_token_2022: bool,
     custom_ata: bool,
@@ -380,6 +386,7 @@ impl SvmEngine {
             heap_size: DEFAULT_HEAP_SIZE,
             check_sigverify: false,
             relax_post_exec_min_balance_check: true,
+            changed_programs: Vec::new(),
             custom_spl_token: false,
             custom_spl_token_2022: false,
             custom_ata: false,
@@ -528,9 +535,7 @@ impl SvmEngine {
         self.sync_sysvar_accounts();
     }
 
-    /// Deploy a compiled sBPF `.so` ELF program under `program_id`.
-    /// Verifies the ELF & bytecode statically; compiles eagerly or lazily according to `self.jit_mode`.
-    pub fn add_program_bytes(&mut self, program_id: [u8; 32], elf_bytes: &[u8]) -> Result<(), ExecError> {
+    fn compile_program(&mut self, program_id: [u8; 32], elf_bytes: &[u8]) -> Result<(), ExecError> {
         let elf = parse_elf(elf_bytes).map_err(ExecError::InvalidProgram)?;
         let verified = verify_loaded_elf(&elf)
             .map_err(ExecError::InvalidProgram)?;
@@ -544,6 +549,30 @@ impl SvmEngine {
             self.custom_ata = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
+        Ok(())
+    }
+
+    /// After a transaction that changed programs is committed: runs the code that their accounts now have.
+    /// On mainnet it runs from the next slot on; here at once, as on `litesvm`.
+    fn reload_changed_programs(&mut self) {
+        for id in std::mem::take(&mut self.changed_programs) {
+            self.programs.remove(&id);
+            let programdata = self.accounts.get(&id).and_then(programdata_of);
+            let code = programdata
+                .and_then(|key| self.accounts.get(&key))
+                .and_then(program_code)
+                .map(<[u8]>::to_vec);
+            if let Some(code) = code {
+                // The loader has checked it. A program that does not compile is not there.
+                let _ = self.compile_program(id, &code);
+            }
+        }
+    }
+
+    /// Deploy a compiled sBPF `.so` ELF program under `program_id`.
+    /// Verifies the ELF & bytecode statically; compiles eagerly or lazily according to `self.jit_mode`.
+    pub fn add_program_bytes(&mut self, program_id: [u8; 32], elf_bytes: &[u8]) -> Result<(), ExecError> {
+        self.compile_program(program_id, elf_bytes)?;
         // Standard BPFLoaderUpgradeable Program account (36 bytes: tag=2 + programdata pubkey)
         let mut prog_acc_data = [0u8; 36];
         prog_acc_data[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -757,6 +786,9 @@ impl SvmEngine {
                     "builtin violated lamport conservation",
                 ));
             }
+            if *program_id == BPF_LOADER_UPGRADEABLE_ID {
+                self.changed_programs.extend(changed_program(accounts, ix_data));
+            }
             let rem_cost = cost.saturating_sub(pre_cost);
             if rem_cost > 0 {
                 *cu_remaining -= rem_cost as i64;
@@ -767,6 +799,9 @@ impl SvmEngine {
             return Ok(());
         }
 
+        if self.changed_programs.contains(program_id) || self.is_closed(program_id) {
+            return Err(ExecError::UnsupportedProgramId);
+        }
         // Clone Arc handle so re-entrant self-CPI (e.g. Anchor `emit_cpi!`) finds the program live!
         let jit_prog = self
             .programs
@@ -784,6 +819,15 @@ impl SvmEngine {
             return_data,
             stack_height,
         )
+    }
+
+    /// Whether this is a program account of the loader that has no code any more.
+    fn is_closed(&self, program_id: &[u8; 32]) -> bool {
+        !self.programs.contains_key(program_id)
+            && self
+                .accounts
+                .get(program_id)
+                .is_some_and(|a| a.executable && programdata_of(a).is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1232,10 +1276,14 @@ pub mod compat {
             Ok(())
         }
 
-        fn charge_fee(&mut self, payer_key: [u8; 32], fee: u64) {
+        /// A failed transaction pays its fee and uses up its durable nonce, or it could run again later.
+        fn commit_failure(&mut self, payer_key: [u8; 32], fee: u64, nonce: Option<[u8; 32]>) {
             if let Some(mut payer) = self.engine.accounts.remove(&payer_key) {
                 payer.lamports = payer.lamports.saturating_sub(fee);
                 self.store_account(payer_key, payer);
+            }
+            if let Some(account) = nonce.and_then(|key| self.engine.accounts.get_mut(&key)) {
+                crate::builtins::advance_nonce(&mut account.data, &self.engine.blockhash);
             }
         }
 
@@ -1311,6 +1359,19 @@ pub mod compat {
             tx: VersionedTransaction,
             commit: bool,
         ) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata> {
+            let result = self.run_tx(tx, commit);
+            if commit && result.is_ok() {
+                self.engine.reload_changed_programs();
+            }
+            self.engine.changed_programs.clear();
+            result
+        }
+
+        fn run_tx(
+            &mut self,
+            tx: VersionedTransaction,
+            commit: bool,
+        ) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata> {
             // Everything checked here fails without executing, so no fee is charged.
             let rejected = |err| FailedTransactionMetadata {
                 err,
@@ -1320,9 +1381,11 @@ pub mod compat {
             if self.sigverify {
                 transaction::verify_signatures(&tx).map_err(rejected)?;
             }
-            if self.blockhash_check {
-                transaction::check_blockhash(&tx, &self.engine).map_err(rejected)?;
-            }
+            let nonce = if self.blockhash_check {
+                transaction::check_blockhash(&tx, &self.engine).map_err(rejected)?
+            } else {
+                None
+            };
             let msg = &tx.message;
             let budget = transaction::compute_budget(&tx).map_err(rejected)?;
             let signature = <[u8; 64]>::from(tx.signatures[0]);
@@ -1361,13 +1424,8 @@ pub mod compat {
                 };
             }
 
-            if working[0].1.lamports < fee {
-                return Err(FailedTransactionMetadata {
-                    err: ExecError::InsufficientFundsForFee,
-                    meta: TransactionMetadata::default(),
-                });
-            }
             let rent = self.engine.rent;
+            transaction::check_fee_payer(&working[0].1, fee, &rent).map_err(rejected)?;
             let relax_rent = self.engine.relax_post_exec_min_balance_check;
             let payer_pre_fee_rent = RentStateInfo::new_pre_exec(
                 &rent,
@@ -1397,7 +1455,10 @@ pub mod compat {
 
             for ci in msg.instructions() {
                 let program = keys[ci.program_id_index as usize].to_bytes();
-                if !is_builtin_program(&program) && !self.engine.programs.contains_key(&program) {
+                if !is_builtin_program(&program)
+                    && !self.engine.programs.contains_key(&program)
+                    && !self.engine.is_closed(&program)
+                {
                     return Err(rejected(ExecError::InvalidProgramForExecution));
                 }
             }
@@ -1502,7 +1563,7 @@ pub mod compat {
                         let consumed = (cu_budget as i64 - cu_remaining).max(0) as u64;
                         // Even on failed tx, fee payer pays fee if committed (Agave semantics)
                         if commit {
-                            self.charge_fee(payer_key, fee);
+                            self.commit_failure(payer_key, fee, nonce);
                         }
                         return Err(FailedTransactionMetadata {
                             err,
@@ -1543,7 +1604,7 @@ pub mod compat {
                     idx as u8,
                 ) {
                     if commit {
-                        self.charge_fee(payer_key, fee);
+                        self.commit_failure(payer_key, fee, nonce);
                     }
                     return Err(FailedTransactionMetadata {
                         err,

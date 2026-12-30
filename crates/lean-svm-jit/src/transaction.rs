@@ -6,9 +6,11 @@ use crate::builtins::{
     ADDRESS_LOOKUP_TABLE_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID,
     SYSTEM_PROGRAM_ID,
 };
+use crate::memory::RuntimeAccount;
 use crate::runtime::{
     BuiltinError, ExecError, SvmEngine, DEFAULT_FEE_PER_SIG, MAX_COMPUTE_BUDGET,
 };
+use crate::syscalls::RentData;
 use solana_address::Address;
 use solana_message::v0::{LoadedAddresses, LoadedMessage, MessageAddressTableLookup};
 use solana_message::VersionedMessage;
@@ -189,32 +191,32 @@ pub(crate) fn verify_signatures(tx: &VersionedTransaction) -> Result<(), ExecErr
 }
 
 /// The blockhash must be the latest one, or the stored value of the durable nonce that the first
-/// instruction advances.
+/// instruction advances. Returns the account of that nonce.
 pub(crate) fn check_blockhash(
     tx: &VersionedTransaction,
     engine: &SvmEngine,
-) -> Result<(), ExecError> {
+) -> Result<Option<[u8; 32]>, ExecError> {
     let recent = tx.message.recent_blockhash().to_bytes();
-    if recent == engine.blockhash
-        || (recent != durable_nonce_from_blockhash(&engine.blockhash)
-            && advances_nonce(tx, engine, &recent))
-    {
-        Ok(())
-    } else {
-        Err(ExecError::BlockhashNotFound)
+    if recent == engine.blockhash {
+        return Ok(None);
     }
+    if recent == durable_nonce_from_blockhash(&engine.blockhash) {
+        return Err(ExecError::BlockhashNotFound);
+    }
+    advanced_nonce(tx, engine, &recent)
+        .map(Some)
+        .ok_or(ExecError::BlockhashNotFound)
 }
 
-fn advances_nonce(tx: &VersionedTransaction, engine: &SvmEngine, recent: &[u8; 32]) -> bool {
+fn advanced_nonce(
+    tx: &VersionedTransaction,
+    engine: &SvmEngine,
+    recent: &[u8; 32],
+) -> Option<[u8; 32]> {
     let message = &tx.message;
     let keys = message.static_account_keys();
-    let Some(first) = message.instructions().first() else {
-        return false;
-    };
-    let Some(&nonce_index) = first.accounts.first() else {
-        return false;
-    };
-    let nonce_index = nonce_index as usize;
+    let first = message.instructions().first()?;
+    let nonce_index = *first.accounts.first()? as usize;
     // A nonce account from a lookup table does not count.
     if nonce_index >= keys.len()
         || keys[first.program_id_index as usize].to_bytes() != SYSTEM_PROGRAM_ID
@@ -224,22 +226,47 @@ fn advances_nonce(tx: &VersionedTransaction, engine: &SvmEngine, recent: &[u8; 3
             None::<&std::collections::HashSet<solana_address::Address>>,
         )
     {
-        return false;
+        return None;
     }
-    let Some(account) = engine.accounts.get(&keys[nonce_index].to_bytes()) else {
-        return false;
-    };
+    let key = keys[nonce_index].to_bytes();
+    let account = engine.accounts.get(&key)?;
     if account.owner != SYSTEM_PROGRAM_ID {
-        return false;
+        return None;
     }
     let Ok((legacy, Some((authority, nonce, _)))) = parse_nonce_state(&account.data) else {
-        return false;
+        return None;
     };
-    !legacy
+    let advances = !legacy
         && nonce == *recent
         && first.accounts.iter().any(|&i| {
             message.is_signer(i as usize) && keys[i as usize].to_bytes() == authority
-        })
+        });
+    advances.then_some(key)
+}
+
+const NONCE_LEN: usize = 80;
+
+/// Agave `validate_fee_payer`: only a wallet and a nonce account can pay a fee, and a nonce account keeps its rent.
+pub(crate) fn check_fee_payer(
+    payer: &RuntimeAccount,
+    fee: u64,
+    rent: &RentData,
+) -> Result<(), ExecError> {
+    if payer.lamports == 0 {
+        return Err(ExecError::AccountNotFound);
+    }
+    let kept = match payer.data.len() {
+        _ if payer.owner != SYSTEM_PROGRAM_ID => return Err(ExecError::InvalidAccountForFee),
+        0 => 0,
+        NONCE_LEN if matches!(parse_nonce_state(&payer.data), Ok((_, Some(_)))) => {
+            rent.minimum_balance(NONCE_LEN)
+        }
+        _ => return Err(ExecError::InvalidAccountForFee),
+    };
+    if payer.lamports < fee.saturating_add(kept) {
+        return Err(ExecError::InsufficientFundsForFee);
+    }
+    Ok(())
 }
 
 pub(crate) fn compute_budget(tx: &VersionedTransaction) -> Result<Budget, ExecError> {
