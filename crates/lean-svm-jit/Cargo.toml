@@ -71,6 +71,10 @@ name = "program_error_diff"
 required-features = ["litesvm-compat"]
 
 [[test]]
+name = "end_of_program"
+required-features = ["litesvm-compat"]
+
+[[test]]
 name = "rent_state_diff"
 required-features = ["litesvm-compat"]
 

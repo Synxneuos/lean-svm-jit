@@ -1814,7 +1814,8 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         }
     }
 
-    // Unknown syscall
+    // Unknown syscall. Like any error that is not a syscall's own, it takes all compute units.
+    ctx.cu_remaining = 0;
     ctx.exit_code = ExitCode::SyscallAbort as u32;
     1
 }
