@@ -25,6 +25,7 @@ A **zero-dependency Solana sBPF (v0..v3) → native x86-64 JIT compiler** and **
 4. **Zero-Dependency Rust Validator Engine + Drop-in `LiteSVM` Crate (with Real Mainnet SPL Token & Token-2022)**
    - `cargo check --no-default-features` compiles the complete Rust JIT + SVM engine (`sbpf`, `x64`, `jit`, `sbpf_jit`, `elf_so`, `memory`, `syscalls`, `builtins`, `crypto`, `runtime`) with **0 external Cargo crates**.
    - Auto-deploys bundled mainnet **`pinocchio_token_program.so`** at `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` and **`spl_token_2022-11.0.0.so`** at `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb` with exact duplicate-account writeback, `r0` entrypoint return handling, SIMD-0392 Agave rent-state transition enforcement, and full crypto syscall parity (`sol_sha256` / `sol_keccak256` / `sol_alt_bn128_*` / `sol_poseidon`).
+   - The data of each account is a memory region of its own (SIMD-0460): as long as the data, writable only if the program may change the account, and growing by up to 10 KiB when the program or a syscall stores behind its end. This applies to `SvmEngine` and `LiteSVM`. It is tested against Agave in `tests/memory_regions.rs`, not proven: the Lean models treat the input as one writable region. Agave's limit on the data growth of a whole transaction is not checked, and batch replay (`ReplayBatchCache`) and `TxWorkspace` still use one input region.
    - Default `litesvm-compat` feature exposes the drop-in `LiteSVM` API (`litesvm = "0.18.2"` is strictly a `[dev-dependency]` for differential fuzzing).
 
 ---

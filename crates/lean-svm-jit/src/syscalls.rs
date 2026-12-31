@@ -14,7 +14,7 @@ use crate::crypto_ext::{
     alt_bn128_g2_add, alt_bn128_g2_compress, alt_bn128_g2_decompress, alt_bn128_g2_mul,
     alt_bn128_pairing, poseidon_bn254_x5,
 };
-use crate::jit::{ExitCode, JitContext};
+use crate::jit::{ExitCode, JitContext, INPUT_MISS_LOAD, INPUT_MISS_STORE};
 use crate::memory::{
     translate_guest_slice, translate_guest_slice_mut, InvokeAccount, SerializedInput,
 };
@@ -370,6 +370,19 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         return 1;
     }
     let state = &mut *(ctx.user_data as *mut SyscallState<'_>);
+    if let INPUT_MISS_LOAD | INPUT_MISS_STORE = ctx.syscall_hash {
+        let store = ctx.syscall_hash == INPUT_MISS_STORE;
+        let served = state.ser_input.regions.as_mut().is_some_and(|map| map.serve_miss(ctx, store));
+        return !served as u32;
+    }
+    let refused = run_syscall(ctx, state);
+    if let Some(map) = &mut state.ser_input.regions {
+        map.end_syscall(refused != 0);
+    }
+    refused
+}
+
+unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32 {
     let h = &SYSCALL_HASHES;
     let hash = ctx.syscall_hash as u32;
     let (r1, r2, r3, r4, r5) = (
@@ -387,7 +400,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 return 1;
             }
             if let Ok(len) = usize::try_from(r2) {
-                if let Some(msg) = translate_guest_slice(&ctx.regions, r1, len, false) {
+                if let Some(msg) = translate_guest_slice(ctx, r1, len, false) {
                     let s = String::from_utf8_lossy(msg);
                     state.logs.push(format!("Program panicked: {s}"));
                 }
@@ -406,7 +419,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let Some(bytes) = translate_guest_slice(&ctx.regions, r1, len, false) else {
+        let Some(bytes) = translate_guest_slice(ctx, r1, len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -446,7 +459,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if !consume_cu(ctx, 100) {
             return 1;
         }
-        let Some(bytes) = translate_guest_slice(&ctx.regions, r1, 32, false) else {
+        let Some(bytes) = translate_guest_slice(ctx, r1, 32, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -473,7 +486,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if count > 0 {
             require_aligned!(ctx, 8, r1);
         }
-        let Some(fields_bytes) = translate_guest_slice(&ctx.regions, r1, hdr_bytes, false) else {
+        let Some(fields_bytes) = translate_guest_slice(ctx, r1, hdr_bytes, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -496,7 +509,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
-            let Some(slice) = translate_guest_slice(&ctx.regions, ptr, len, false) else {
+            let Some(slice) = translate_guest_slice(ctx, ptr, len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
@@ -521,12 +534,12 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let Some(src_bytes) = translate_guest_slice(&ctx.regions, r2, len, false) else {
+        let Some(src_bytes) = translate_guest_slice(ctx, r2, len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
         let src_ptr = src_bytes.as_ptr();
-        let Some(dst_bytes) = translate_guest_slice_mut(&ctx.regions, r1, len) else {
+        let Some(dst_bytes) = translate_guest_slice_mut(ctx, r1, len) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -548,7 +561,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let Some(dst_bytes) = translate_guest_slice_mut(&ctx.regions, r1, len) else {
+        let Some(dst_bytes) = translate_guest_slice_mut(ctx, r1, len) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -565,11 +578,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let Some(s1) = translate_guest_slice(&ctx.regions, r1, len, false) else {
+        let Some(s1) = translate_guest_slice(ctx, r1, len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let Some(s2) = translate_guest_slice(&ctx.regions, r2, len, false) else {
+        let Some(s2) = translate_guest_slice(ctx, r2, len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -586,7 +599,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             d
         };
         require_aligned!(ctx, 4, r4);
-        let Some(res_out) = translate_guest_slice_mut(&ctx.regions, r4, 4) else {
+        let Some(res_out) = translate_guest_slice_mut(ctx, r4, 4) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -608,7 +621,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if count > 0 {
             require_aligned!(ctx, 8, r1);
         }
-        let Some(vecs) = translate_guest_slice(&ctx.regions, r1, count.saturating_mul(16), false) else {
+        let Some(vecs) = translate_guest_slice(ctx, r1, count.saturating_mul(16), false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -631,7 +644,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
-            let Some(chunk) = translate_guest_slice(&ctx.regions, ptr, len, false) else {
+            let Some(chunk) = translate_guest_slice(ctx, ptr, len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
@@ -647,7 +660,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         match hasher {
             ActiveHasher::Sha512(s) => {
                 let digest = s.finalize();
-                let Some(out) = translate_guest_slice_mut(&ctx.regions, r3, 64) else {
+                let Some(out) = translate_guest_slice_mut(ctx, r3, 64) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -659,7 +672,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                     ActiveHasher::Keccak256(k) => k.finalize(),
                     ActiveHasher::Sha512(_) => unreachable!(),
                 };
-                let Some(out) = translate_guest_slice_mut(&ctx.regions, r3, 32) else {
+                let Some(out) = translate_guest_slice_mut(ctx, r3, 32) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -676,15 +689,15 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         // Validate output buffer is writable before reading inputs (matches Agave order)
-        if translate_guest_slice_mut(&ctx.regions, r4, 64).is_none() {
+        if translate_guest_slice_mut(ctx, r4, 64).is_none() {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         }
-        let Some(hash_bytes) = translate_guest_slice(&ctx.regions, r1, 32, false) else {
+        let Some(hash_bytes) = translate_guest_slice(ctx, r1, 32, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let Some(sig_bytes) = translate_guest_slice(&ctx.regions, r3, 64, false) else {
+        let Some(sig_bytes) = translate_guest_slice(ctx, r3, 64, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -692,7 +705,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         let sig_arr: [u8; 64] = sig_bytes.try_into().unwrap();
         match secp256k1_recover(&hash_arr, r2, &sig_arr) {
             Ok(pubkey) => {
-                let Some(out) = translate_guest_slice_mut(&ctx.regions, r4, 64) else {
+                let Some(out) = translate_guest_slice_mut(ctx, r4, 64) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -719,7 +732,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if !consume_cu(ctx, cost) {
             return 1;
         }
-        let Some(pt_bytes) = translate_guest_slice(&ctx.regions, r2, 32, false) else {
+        let Some(pt_bytes) = translate_guest_slice(ctx, r2, 32, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -750,11 +763,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if !consume_cu(ctx, cost) {
             return 1;
         }
-        let Some(lhs_bytes) = translate_guest_slice(&ctx.regions, r3, 32, false) else {
+        let Some(lhs_bytes) = translate_guest_slice(ctx, r3, 32, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let Some(rhs_bytes) = translate_guest_slice(&ctx.regions, r4, 32, false) else {
+        let Some(rhs_bytes) = translate_guest_slice(ctx, r4, 32, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -771,7 +784,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         };
         match res {
             Some(out_pt) => {
-                let Some(dst) = translate_guest_slice_mut(&ctx.regions, r5, 32) else {
+                let Some(dst) = translate_guest_slice_mut(ctx, r5, 32) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -806,11 +819,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         }
         let n = r4 as usize;
         let byte_len = n * 32;
-        let Some(scalars_bytes) = translate_guest_slice(&ctx.regions, r2, byte_len, false) else {
+        let Some(scalars_bytes) = translate_guest_slice(ctx, r2, byte_len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let Some(points_bytes) = translate_guest_slice(&ctx.regions, r3, byte_len, false) else {
+        let Some(points_bytes) = translate_guest_slice(ctx, r3, byte_len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -827,7 +840,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         };
         match res {
             Some(out_pt) => {
-                let Some(dst) = translate_guest_slice_mut(&ctx.regions, r5, 32) else {
+                let Some(dst) = translate_guest_slice_mut(ctx, r5, 32) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -853,12 +866,12 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if !consume_cu(ctx, cost) {
             return 1;
         }
-        if translate_guest_slice_mut(&ctx.regions, r5, 32).is_none() {
+        if translate_guest_slice_mut(ctx, r5, 32).is_none() {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         }
         let count = r4 as usize;
-        let Some(vecs) = translate_guest_slice(&ctx.regions, r3, count * 16, false) else {
+        let Some(vecs) = translate_guest_slice(ctx, r3, count * 16, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -866,7 +879,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         for i in 0..count {
             let ptr = u64::from_le_bytes(vecs[i * 16..i * 16 + 8].try_into().unwrap());
             let len = u64::from_le_bytes(vecs[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as usize;
-            let Some(chunk) = translate_guest_slice(&ctx.regions, ptr, len, false) else {
+            let Some(chunk) = translate_guest_slice(ctx, ptr, len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
@@ -875,7 +888,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         let refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
         match poseidon_bn254_x5(r2 == 0, &refs) {
             Ok(out) => {
-                let Some(dst) = translate_guest_slice_mut(&ctx.regions, r5, 32) else {
+                let Some(dst) = translate_guest_slice_mut(ctx, r5, 32) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -915,11 +928,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if !consume_cu(ctx, cost) {
             return 1;
         }
-        if translate_guest_slice_mut(&ctx.regions, r4, out_len).is_none() {
+        if translate_guest_slice_mut(ctx, r4, out_len).is_none() {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         }
-        let Some(input) = translate_guest_slice(&ctx.regions, r2, r3 as usize, false) else {
+        let Some(input) = translate_guest_slice(ctx, r2, r3 as usize, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -934,7 +947,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         };
         match res {
             Some(bytes) => {
-                let Some(dst) = translate_guest_slice_mut(&ctx.regions, r4, out_len) else {
+                let Some(dst) = translate_guest_slice_mut(ctx, r4, out_len) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -965,11 +978,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if !consume_cu(ctx, cost) {
             return 1;
         }
-        if translate_guest_slice_mut(&ctx.regions, r4, out_len).is_none() {
+        if translate_guest_slice_mut(ctx, r4, out_len).is_none() {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         }
-        let Some(input) = translate_guest_slice(&ctx.regions, r2, r3 as usize, false) else {
+        let Some(input) = translate_guest_slice(ctx, r2, r3 as usize, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -983,7 +996,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         };
         match res {
             Some(bytes) => {
-                let Some(dst) = translate_guest_slice_mut(&ctx.regions, r4, out_len) else {
+                let Some(dst) = translate_guest_slice_mut(ctx, r4, out_len) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -1007,7 +1020,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         require_aligned!(ctx, 8, r1);
-        let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 40) else {
+        let Some(out) = translate_guest_slice_mut(ctx, r1, 40) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -1026,7 +1039,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         require_aligned!(ctx, 8, r1);
-        let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 24) else {
+        let Some(out) = translate_guest_slice_mut(ctx, r1, 24) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -1046,7 +1059,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         require_aligned!(ctx, 8, r1);
-        let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 40) else {
+        let Some(out) = translate_guest_slice_mut(ctx, r1, 40) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -1072,7 +1085,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         require_aligned!(ctx, 8, r1);
-        let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 8) else {
+        let Some(out) = translate_guest_slice_mut(ctx, r1, 8) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -1091,7 +1104,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         require_aligned!(ctx, 16, r1);
-        let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 96) else {
+        let Some(out) = translate_guest_slice_mut(ctx, r1, 96) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -1121,11 +1134,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         let len = len_u64 as usize;
-        if translate_guest_slice_mut(&ctx.regions, r2, len).is_none() {
+        if translate_guest_slice_mut(ctx, r2, len).is_none() {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         }
-        let Some(id_bytes) = translate_guest_slice(&ctx.regions, r1, 32, false) else {
+        let Some(id_bytes) = translate_guest_slice(ctx, r1, 32, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -1178,7 +1191,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.regs[0] = 1; // OFFSET_LENGTH_EXCEEDS_SYSVAR
             return 0;
         }
-        let Some(out) = translate_guest_slice_mut(&ctx.regions, r2, len) else {
+        let Some(out) = translate_guest_slice_mut(ctx, r2, len) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -1199,7 +1212,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             require_aligned!(ctx, 8, r1);
         }
         let seeds_len = r2 as usize;
-        let Some(seed_hdrs) = translate_guest_slice(&ctx.regions, r1, seeds_len * 16, false) else {
+        let Some(seed_hdrs) = translate_guest_slice(ctx, r1, seeds_len * 16, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -1212,13 +1225,13 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 ctx.exit_code = ExitCode::SyscallAbort as u32;
                 return 1;
             }
-            let Some(s) = translate_guest_slice(&ctx.regions, ptr, len, false) else {
+            let Some(s) = translate_guest_slice(ctx, ptr, len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
             base_sha.update(s);
         }
-        let Some(prog_bytes) = translate_guest_slice(&ctx.regions, r3, 32, false) else {
+        let Some(prog_bytes) = translate_guest_slice(ctx, r3, 32, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -1230,7 +1243,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             base_sha.update(b"ProgramDerivedAddress");
             let candidate = base_sha.finalize();
             if !is_on_ed25519_curve(&candidate) {
-                let Some(out) = translate_guest_slice_mut(&ctx.regions, r4, 32) else {
+                let Some(out) = translate_guest_slice_mut(ctx, r4, 32) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -1271,7 +1284,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             }
             match found {
                 Some((pda, bump)) => {
-                    let Some(out) = translate_guest_slice_mut(&ctx.regions, r4, 32) else {
+                    let Some(out) = translate_guest_slice_mut(ctx, r4, 32) else {
                         ctx.exit_code = ExitCode::AccessViolation as u32;
                         return 1;
                     };
@@ -1281,7 +1294,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                         return 1;
                     }
                     out.copy_from_slice(&pda);
-                    let Some(bump_out) = translate_guest_slice_mut(&ctx.regions, r5, 1) else {
+                    let Some(bump_out) = translate_guest_slice_mut(ctx, r5, 1) else {
                         ctx.exit_code = ExitCode::AccessViolation as u32;
                         return 1;
                     };
@@ -1305,7 +1318,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         let len = r2 as usize;
-        let Some(data) = translate_guest_slice(&ctx.regions, r1, len, false) else {
+        let Some(data) = translate_guest_slice(ctx, r1, len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -1325,11 +1338,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             if !consume_cu(ctx, ((copy_len as u64).saturating_add(32)) / 250) {
                 return 1;
             }
-            let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, copy_len) else {
+            let Some(out) = translate_guest_slice_mut(ctx, r1, copy_len) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
-            let Some(pid_out) = translate_guest_slice_mut(&ctx.regions, r3, 32) else {
+            let Some(pid_out) = translate_guest_slice_mut(ctx, r3, 32) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
@@ -1359,7 +1372,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if !consume_cu(ctx, if r1 == 0 { 100 } else { 110 }) {
             return 1;
         }
-        if r1 != 0 && translate_guest_slice(&ctx.regions, r1, 32, false).is_none() {
+        if r1 != 0 && translate_guest_slice(ctx, r1, 32, false).is_none() {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         }
@@ -1396,7 +1409,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             //   0..8: program_id_addr, 8..16: accounts_addr, 16..24: accounts_len,
             //   24..32: data_addr, 32..40: data_len
             require_aligned!(ctx, 8, r1);
-            let Some(ix_hdr) = translate_guest_slice(&ctx.regions, r1, 40, false) else {
+            let Some(ix_hdr) = translate_guest_slice(ctx, r1, 40, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
@@ -1418,14 +1431,14 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 return 1;
             }
 
-            let Some(pid_slice) = translate_guest_slice(&ctx.regions, pid_addr, 32, false) else {
+            let Some(pid_slice) = translate_guest_slice(ctx, pid_addr, 32, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
             let mut callee_pid = [0u8; 32];
             callee_pid.copy_from_slice(pid_slice);
 
-            let Some(ix_data_slice) = translate_guest_slice(&ctx.regions, data_addr, data_len, false) else {
+            let Some(ix_data_slice) = translate_guest_slice(ctx, data_addr, data_len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
@@ -1439,7 +1452,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             if accs_len > 0 {
                 require_aligned!(ctx, 8, accs_addr);
             }
-            let Some(meta_bytes) = translate_guest_slice(&ctx.regions, accs_addr, meta_bytes_len, false) else {
+            let Some(meta_bytes) = translate_guest_slice(ctx, accs_addr, meta_bytes_len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
@@ -1449,7 +1462,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 let pk_addr = u64::from_le_bytes(meta_bytes[base..base + 8].try_into().unwrap());
                 let is_writable = meta_bytes[base + 8] != 0;
                 let is_signer = meta_bytes[base + 9] != 0;
-                let Some(pk_slice) = translate_guest_slice(&ctx.regions, pk_addr, 32, false) else {
+                let Some(pk_slice) = translate_guest_slice(ctx, pk_addr, 32, false) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -1464,7 +1477,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             //   24..48: data StableVec (addr, cap, len)
             //   48..80: program_id (32 bytes)
             require_aligned!(ctx, 8, r1);
-            let Some(ix_hdr) = translate_guest_slice(&ctx.regions, r1, 80, false) else {
+            let Some(ix_hdr) = translate_guest_slice(ctx, r1, 80, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
@@ -1485,7 +1498,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             if !consume_cu(ctx, trans_cost) {
                 return 1;
             }
-            let Some(ix_data_slice) = translate_guest_slice(&ctx.regions, data_addr, data_len, false) else {
+            let Some(ix_data_slice) = translate_guest_slice(ctx, data_addr, data_len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
@@ -1496,7 +1509,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
-            let Some(meta_bytes) = translate_guest_slice(&ctx.regions, accs_addr, meta_bytes_len, false) else {
+            let Some(meta_bytes) = translate_guest_slice(ctx, accs_addr, meta_bytes_len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
@@ -1522,7 +1535,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if signer_sets_len > 0 {
             require_aligned!(ctx, 8, r4);
             let Some(sets_bytes) =
-                translate_guest_slice(&ctx.regions, r4, signer_sets_len * 16, false)
+                translate_guest_slice(ctx, r4, signer_sets_len * 16, false)
             else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
@@ -1538,7 +1551,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 if s_len > 0 {
                     require_aligned!(ctx, 8, s_addr);
                 }
-                let Some(seed_hdrs) = translate_guest_slice(&ctx.regions, s_addr, s_len * 16, false) else {
+                let Some(seed_hdrs) = translate_guest_slice(ctx, s_addr, s_len * 16, false) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
                 };
@@ -1550,7 +1563,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                         ctx.exit_code = ExitCode::SyscallAbort as u32;
                         return 1;
                     }
-                    let Some(chunk) = translate_guest_slice(&ctx.regions, ptr, len_u64 as usize, false) else {
+                    let Some(chunk) = translate_guest_slice(ctx, ptr, len_u64 as usize, false) else {
                         ctx.exit_code = ExitCode::AccessViolation as u32;
                         return 1;
                     };
@@ -1591,7 +1604,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             let is_c_abi = hash == h.sol_invoke_signed_c;
             let stride = if is_c_abi { 56usize } else { 48usize };
             require_aligned!(ctx, 8, r2);
-            let Some(infos_bytes) = translate_guest_slice(&ctx.regions, r2, n_infos * stride, false)
+            let Some(infos_bytes) = translate_guest_slice(ctx, r2, n_infos * stride, false)
             else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
@@ -1602,7 +1615,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 let base = i * stride;
                 let key_addr =
                     u64::from_le_bytes(infos_bytes[base..base + 8].try_into().unwrap());
-                let Some(pk_slice) = translate_guest_slice(&ctx.regions, key_addr, 32, false)
+                let Some(pk_slice) = translate_guest_slice(ctx, key_addr, 32, false)
                 else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
@@ -1683,7 +1696,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                     && m.is_writable
                     && state.caller_accounts[m.original_index].key == pk
             }) {
-                if let Some(len_bytes) = translate_guest_slice(&ctx.regions, data_len_addr, 8, false)
+                if let Some(len_bytes) = translate_guest_slice(ctx, data_len_addr, 8, false)
                 {
                     let info_len = u64::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
                     let ser_len = u64::from_le_bytes(
@@ -1789,11 +1802,17 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                     }) {
                         let post_len =
                             state.caller_accounts[meta.original_index].account.data.len() as u64;
-                        if let Some(dst) = translate_guest_slice_mut(&ctx.regions, data_len_addr, 8)
+                        if let Some(dst) = translate_guest_slice_mut(ctx, data_len_addr, 8)
                         {
                             dst.copy_from_slice(&post_len.to_le_bytes());
                         }
                     }
+                }
+                let ser = &mut *state.ser_input;
+                if let Some(r) =
+                    ser.refresh_regions(&state.program_id, state.caller_accounts, &synced)
+                {
+                    ctx.regions[1] = r;
                 }
                 if ctx.cu_remaining < 0 {
                     ctx.exit_code = ExitCode::OutOfCompute as u32;
