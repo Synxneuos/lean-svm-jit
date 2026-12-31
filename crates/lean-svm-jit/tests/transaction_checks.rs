@@ -2,6 +2,8 @@
 //! both real `litesvm` and this engine.
 
 use agave_feature_set::{direct_account_pointers_in_program_input, FeatureSet};
+use ed25519_dalek::hazmat::{raw_sign, ExpandedSecretKey};
+use ed25519_dalek::{Sha512, SigningKey};
 use lean_svm_jit::crypto::murmur3_32;
 use lean_svm_jit::{JitMode, LiteSVM as Jit};
 use litesvm::LiteSVM as Agave;
@@ -179,6 +181,47 @@ fn signature_blockhash_and_replay_are_checked() {
     pair.agave.expire_blockhash();
     pair.jit.expire_blockhash();
     assert_eq!(pair.send(&ix), both("Ok"));
+}
+
+/// Agave's bank remembers messages, not signatures. `litesvm` remembers signatures and would run
+/// the second transaction, so this test has only this engine.
+#[test]
+fn a_second_signature_for_the_same_message_is_a_replay() {
+    let mut jit = Jit::new();
+    let to = Address::new_from_array([12; 32]);
+    let wallet = Account { lamports: 10 * FUNDS, rent_epoch: u64::MAX, ..Default::default() };
+    jit.set_account(payer().pubkey(), wallet).unwrap();
+
+    // System program: transfer.
+    let transfer = Instruction::new_with_bytes(
+        SYSTEM,
+        &[&2u32.to_le_bytes()[..], &FUNDS.to_le_bytes()].concat(),
+        vec![AccountMeta::new(payer().pubkey(), true), AccountMeta::new(to, false)],
+    );
+    let message = Message::new_with_blockhash(
+        &[transfer],
+        Some(&payer().pubkey()),
+        &jit.latest_blockhash(),
+    );
+    let first =
+        VersionedTransaction::try_new(VersionedMessage::Legacy(message), &[&payer()]).unwrap();
+
+    // The same key signs again, with another nonce.
+    let seed = [3; 32]; // of `payer()`
+    let mut key = ExpandedSecretKey::from(&seed);
+    key.hash_prefix[0] ^= 1;
+    let public = SigningKey::from_bytes(&seed).verifying_key();
+    let mut second = first.clone();
+    second.signatures[0] =
+        raw_sign::<Sha512>(&key, &first.message.serialize(), &public).to_bytes().into();
+    assert_ne!(first.signatures, second.signatures);
+
+    // On its own the second signature is good.
+    assert!(jit.simulate_transaction(second.clone()).is_ok());
+    assert!(jit.send_transaction(first).is_ok());
+    let err = jit.send_transaction(second).unwrap_err().err;
+    assert_eq!(format!("{err:?}"), "AlreadyProcessed");
+    assert_eq!(jit.get_account(&to).unwrap().lamports, FUNDS);
 }
 
 #[test]

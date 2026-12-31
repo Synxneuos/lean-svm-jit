@@ -1214,8 +1214,9 @@ pub mod compat {
         blockhash_check: bool,
         /// Set by `with_compute_budget`; replaces every transaction's own limit, as in `litesvm`.
         compute_unit_override: Option<u64>,
-        /// Signatures of the last transactions that executed, oldest first.
-        history: std::collections::VecDeque<[u8; 64]>,
+        /// Message hashes of the last transactions that executed, oldest first. Not signatures: a
+        /// signer can make a second valid signature for the same message.
+        history: std::collections::VecDeque<[u8; 32]>,
     }
 
     impl Default for LiteSVM {
@@ -1388,8 +1389,8 @@ pub mod compat {
             };
             let msg = &tx.message;
             let budget = transaction::compute_budget(&tx).map_err(rejected)?;
-            let signature = <[u8; 64]>::from(tx.signatures[0]);
-            if self.sigverify && self.history.contains(&signature) {
+            let message_hash = Sha256::hash_slices(&[&msg.serialize()]);
+            if self.sigverify && self.history.contains(&message_hash) {
                 return Err(rejected(ExecError::AlreadyProcessed));
             }
             let fee = transaction::fee(&tx, &budget);
@@ -1495,7 +1496,7 @@ pub mod compat {
                 if self.history.len() == transaction::HISTORY_CAPACITY {
                     self.history.pop_front();
                 }
-                self.history.push_back(signature);
+                self.history.push_back(message_hash);
             }
 
             for (index, ci) in compiled_ixs.iter().enumerate() {
