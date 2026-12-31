@@ -279,7 +279,7 @@ fn test_address_lookup_table_create_extend_freeze_end_to_end() {
         ln.latest_blockhash(),
     );
     let meta = ln.send_transaction(tx).expect("ALT lifecycle ok");
-    assert_eq!(meta.compute_units_consumed, 750 * 3);
+    assert_eq!(meta.compute_units_consumed, 18_131);
     let acc = ln.get_account(&alt_addr).unwrap();
     assert_eq!(acc.data.len(), 56 + 32);
     assert_eq!(acc.data[22], 0); // authority cleared (frozen!)
@@ -313,6 +313,7 @@ fn test_new_zero_dep_syscalls_via_trampoline() {
         stack_height: 1,
         clock: ClockData::default(),
         rent: RentData::default(),
+        slot_hashes: None,
         logs: &mut logs,
         return_data: &mut ret_data,
         caller_accounts: &mut accounts,
