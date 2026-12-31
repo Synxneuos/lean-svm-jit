@@ -1236,3 +1236,80 @@ pub fn parse_elf_shared_text(elf: &[u8]) -> Result<LoadedElfShared, VerifyError>
         entry_pc: (entry_off as usize) / 8,
     })
 }
+/// Memory accesses in a row through one base register, all loads or all stores, that generated code
+/// checks together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessRun {
+    /// Lowest offset from the base register.
+    pub min_off: i32,
+    /// End of the highest access, as an offset from the base register.
+    pub max_end: i32,
+    pub count: usize,
+}
+
+impl AccessRun {
+    const MAX_SPAN: i32 = 65536;
+    const PC_BITS: u32 = 21;
+    const MAX_COUNT: usize = (1 << (32 - Self::PC_BITS)) - 1;
+
+    /// Offset, width and base register of a memory access.
+    fn access(insn: Insn) -> Option<(i32, i32, u8, bool)> {
+        match insn {
+            Insn::Ldx { w, src, off, .. } => Some((off as i32, w.bytes() as i32, src, false)),
+            Insn::Stx { w, dst, off, .. } | Insn::StImm { w, dst, off, .. } => {
+                Some((off as i32, w.bytes() as i32, dst, true))
+            }
+            _ => None,
+        }
+    }
+
+    /// The run that starts with the memory access at `pc` and ends before `end_pc`.
+    pub fn at(insns: &[Option<Insn>], pc: usize, end_pc: usize) -> Self {
+        let mut run = Self { min_off: 0, max_end: 0, count: 0 };
+        let mut first = None;
+        while pc + run.count < end_pc && run.count < Self::MAX_COUNT {
+            let Some(insn) = insns[pc + run.count] else { break };
+            let Some((off, width, base, store)) = Self::access(insn) else { break };
+            let (min_off, max_end) = match first {
+                None => (off, off + width),
+                Some(kind) if kind == (base, store) => {
+                    (run.min_off.min(off), run.max_end.max(off + width))
+                }
+                Some(_) => break,
+            };
+            if max_end - min_off > Self::MAX_SPAN {
+                break;
+            }
+            first = Some((base, store));
+            run = Self { min_off, max_end, count: run.count + 1 };
+            // The rest would go through another address, or through a run that cannot be named.
+            if matches!(insn, Insn::Ldx { dst, .. } if dst == base) || pc >> Self::PC_BITS != 0 {
+                break;
+            }
+        }
+        run
+    }
+
+    pub fn span(self) -> usize {
+        (self.max_end - self.min_off) as usize
+    }
+
+    /// Names the run at `pc` for [`Self::accesses`]; 0 for a single access.
+    pub fn tag(self, pc: usize) -> u32 {
+        if self.count == 1 {
+            0
+        } else {
+            (self.count as u32) << Self::PC_BITS | pc as u32
+        }
+    }
+
+    /// Distance from the lowest address of the run, and width, of each access of the run `tag`.
+    pub fn accesses(insns: &[Option<Insn>], tag: u32) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let pc = (tag & ((1 << Self::PC_BITS) - 1)) as usize;
+        let count = (tag >> Self::PC_BITS) as usize;
+        let run = insns[pc..pc + count].iter().filter_map(|i| Self::access((*i)?));
+        let min_off = run.clone().map(|(off, ..)| off).min().unwrap_or(0);
+        run.map(move |(off, width, ..)| ((off - min_off) as u64, width as u64))
+    }
+}
+

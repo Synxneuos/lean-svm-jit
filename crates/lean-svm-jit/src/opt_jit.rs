@@ -32,14 +32,14 @@
 use std::collections::HashMap;
 
 use crate::jit::{
-    map_reg, ExitCode, JitContext, JitRegion, CTX_CALLX_TBL_OFF, CTX_CALL_DEPTH_OFF, CTX_CU_OFF,
-    CTX_EXIT_CODE_OFF, CTX_FRAMES_OFF, CTX_NEXT_PC_OFF, CTX_NUM_SLOTS_OFF, CTX_REGIONS_OFF,
-    CTX_REGS_OFF, CTX_STACK_BIAS_OFF, CTX_SYSCALL_OFF, CTX_TRAMPOLINE_OFF, EXIT_CODE_CONTINUE,
+    input_miss_call, map_reg, ExitCode, JitContext, JitRegion, CTX_CALLX_TBL_OFF,
+    CTX_CALL_DEPTH_OFF, CTX_CU_OFF, CTX_EXIT_CODE_OFF, CTX_FRAMES_OFF, CTX_INPUT_IS_SPLIT_OFF,
+    CTX_NEXT_PC_OFF, CTX_NUM_SLOTS_OFF, CTX_REGIONS_OFF, CTX_REGS_OFF, CTX_STACK_BIAS_OFF, CTX_SYSCALL_OFF, CTX_TRAMPOLINE_OFF, EXIT_CODE_CONTINUE,
     FRAME_STRIDE, MAX_CALL_DEPTH, REGION_STRIDE,
 };
 use crate::memory::{MM_HEAP_START, MM_INPUT_START, MM_STACK_START, STACK_FRAME_SIZE};
 use crate::sbpf::{
-    jump_target_pc, parse_elf, verify_loaded_elf, AluOp, BasicBlock, EndianKind, Insn as SbpfInsn,
+    jump_target_pc, parse_elf, verify_loaded_elf, AccessRun, AluOp, BasicBlock, EndianKind, Insn as SbpfInsn,
     JmpCond, MemWidth, VerifiedProgram, Version,
 };
 use crate::x64::{self, Cond, Insn as X64Insn, Reg};
@@ -273,15 +273,20 @@ fn emit_prologue(e: &mut OptEmitter) {
 }
 
 /// Shared L1i-hot leaf helper for O(1) bit-shift (`slot = vm_addr >> 32`) guest bounds checking:
-/// Input: `rax = vm_addr`, `rcx = span_bytes`.
+/// Input: `rax = vm_addr`, `ecx = span_bytes`, bits 32.. of `rcx` the merged accesses, if any
+/// ([`crate::sbpf::AccessRun::tag`]).
 /// Output: `rcx = host_ptr(rax)` (clobbers only `rax`/`rcx`/`rdx`; 0 guest regs touched).
 /// Dispatches directly by 4 GiB Solana virtual address slot (`4=Input`, `2=Stack`, `3=Heap`,
 /// `0..2=Rodata` for reads) — ZERO region loop and ZERO miss restores!
 /// On out-of-bounds / RO-write fault: discards the 8-byte leaf return address via `pop rdx`
 /// and jumps to `LBL_TRAP_ACCESS`.
+///
+/// Region 1 is the input region used last. An access that is not inside it goes to the host, which
+/// makes the right region current ([`crate::memory::InputMap`]) or refuses.
 fn emit_mem_helper(e: &mut OptEmitter, is_store: bool) {
     e.label(if is_store { LBL_HELPER_MEM_WRITE } else { LBL_HELPER_MEM_READ });
     let trap_lbl = e.fresh_label();
+    let miss_lbl = e.fresh_label();
     let r_input_lbl = e.fresh_label();
     let r_stack_lbl = e.fresh_label();
     let r_heap_lbl = e.fresh_label();
@@ -308,6 +313,7 @@ fn emit_mem_helper(e: &mut OptEmitter, is_store: bool) {
 
     let emit_single_region = |e: &mut OptEmitter, lbl: usize, r_idx: usize| {
         let r_off = CTX_REGIONS_OFF + (r_idx as i32) * REGION_STRIDE;
+        let trap_lbl = if r_idx == 1 { miss_lbl } else { trap_lbl };
         e.label(lbl);
         e.emit_all(&[
             X64Insn::Load64(Reg::Rdx, Reg::R15, r_off),
@@ -316,11 +322,11 @@ fn emit_mem_helper(e: &mut OptEmitter, is_store: bool) {
         e.jcc(Cond::B, trap_lbl);
         e.emit_all(&[
             X64Insn::Load64(Reg::Rdx, Reg::R15, r_off + 8),
-            X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+            X64Insn::CmpRR32(Reg::Rdx, Reg::Rcx),
         ]);
         e.jcc(Cond::B, trap_lbl);
         e.emit_all(&[
-            X64Insn::SubRR64(Reg::Rdx, Reg::Rcx),
+            X64Insn::SubRR32(Reg::Rdx, Reg::Rcx),
             X64Insn::CmpRR64(Reg::Rax, Reg::Rdx),
         ]);
         e.jcc(Cond::A, trap_lbl);
@@ -344,6 +350,19 @@ fn emit_mem_helper(e: &mut OptEmitter, is_store: bool) {
     if !is_store {
         emit_single_region(e, r_rodata_lbl, 3);
     }
+
+    e.label(miss_lbl);
+    e.emit_all(&[
+        X64Insn::AddRegMem64(Reg::Rax, Reg::R15, CTX_REGIONS_OFF + REGION_STRIDE),
+        X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_INPUT_IS_SPLIT_OFF),
+        X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+    ]);
+    e.jcc(Cond::E, trap_lbl);
+    e.emit(X64Insn::PushReg(Reg::Rax)); // aligns the stack
+    e.emit_all(&input_miss_call(is_store, 64));
+    e.emit(X64Insn::PopReg(Reg::Rdx));
+    e.jcc(Cond::Ne, trap_lbl);
+    e.emit(X64Insn::Ret);
 }
 
 fn emit_miss_stubs_and_epilogue(e: &mut OptEmitter) {
@@ -397,8 +416,12 @@ fn emit_miss_stubs_and_epilogue(e: &mut OptEmitter) {
 /// Calls the shared L1i-hot leaf helper (10 bytes at call site instead of ~180 bytes inline!),
 /// probing **Input (Region 1) FIRST**, then Stack (0), Heap (2), and Rodata (3 for loads only).
 #[inline]
-fn emit_checked_span_translate(e: &mut OptEmitter, is_store: bool, span: i32) {
-    e.emit(X64Insn::MovImm32(Reg::Rcx, span as u32));
+fn emit_checked_span_translate(e: &mut OptEmitter, is_store: bool, pc: usize, run: AccessRun) {
+    let span = run.span() as u32;
+    match run.tag(pc) {
+        0 => e.emit(X64Insn::MovImm32(Reg::Rcx, span)),
+        tag => e.emit(X64Insn::MovImm64(Reg::Rcx, (tag as u64) << 32 | span as u64)),
+    }
     if is_store {
         e.used_mem_write = true;
         e.call_lbl(LBL_HELPER_MEM_WRITE);
@@ -754,101 +777,32 @@ fn compile_block_opt<A: BodyAddrLookup + ?Sized>(
 
         // === Optimization 2: Intra-Block Contiguous Base-Pointer Span Coalescing (RCE) ===
         match insn {
-            SbpfInsn::Ldx { w, dst: first_dst, src: base, off } => {
-                // Scan consecutive `Ldx` on the same `base` (up to `max_end - min_off <= 65536`)
-                let mut min_off = off as i32;
-                let mut max_end = (off as i32) + (w.bytes() as i32);
-                let mut run_end_pc = next_pc;
-                let mut run_count = 1usize;
-                if first_dst != base {
-                    let mut scan = next_pc;
-                    while scan < blk.end_pc {
-                        let Some(SbpfInsn::Ldx { w: w2, dst: d2, src: s2, off: o2 }) = prog.insns[scan] else {
-                            break;
-                        };
-                        if s2 != base {
-                            break;
-                        }
-                        let new_min = min_off.min(o2 as i32);
-                        let new_max = max_end.max((o2 as i32) + (w2.bytes() as i32));
-                        if new_max - new_min > 65536 {
-                            break;
-                        }
-                        min_off = new_min;
-                        max_end = new_max;
-                        run_count += 1;
-                        scan += 1;
-                        run_end_pc = scan;
-                        if d2 == base {
-                            break; // base overwritten after this load
-                        }
-                    }
-                }
-                let span = max_end - min_off;
+            SbpfInsn::Ldx { src: base, .. }
+            | SbpfInsn::Stx { dst: base, .. }
+            | SbpfInsn::StImm { dst: base, .. } => {
+                let is_store = !matches!(insn, SbpfInsn::Ldx { .. });
+                let run = AccessRun::at(&prog.insns, pc, blk.end_pc);
                 e.emit(X64Insn::MovRR64(Reg::Rax, map_reg(base)));
-                if min_off != 0 {
-                    e.emit(X64Insn::AddImm64(Reg::Rax, min_off));
+                if run.min_off != 0 {
+                    e.emit(X64Insn::AddImm64(Reg::Rax, run.min_off));
                 }
-                emit_checked_span_translate(e, false, span);
-                let mut cur = pc;
-                for _ in 0..run_count {
-                    if let Some(SbpfInsn::Ldx { w: wi, dst: di, off: oi, .. }) = prog.insns[cur] {
-                        emit_direct_load(e, wi, map_reg(di), (oi as i32) - min_off);
-                    }
-                    cur += 1;
-                }
-                rcx_is_r10_host = false;
-                pc = run_end_pc;
-                continue;
-            }
-            SbpfInsn::Stx { w, dst: base, off, .. } | SbpfInsn::StImm { w, dst: base, off, .. } => {
-                // Scan consecutive `Stx` / `StImm` on the same `base`
-                let mut min_off = off as i32;
-                let mut max_end = (off as i32) + (w.bytes() as i32);
-                let mut run_end_pc = next_pc;
-                let mut run_count = 1usize;
-                let mut scan = next_pc;
-                while scan < blk.end_pc {
-                    let (s_base, s_off, s_w) = match prog.insns[scan] {
-                        Some(SbpfInsn::Stx { w: w2, dst: b2, off: o2, .. })
-                        | Some(SbpfInsn::StImm { w: w2, dst: b2, off: o2, .. }) => (b2, o2, w2),
-                        _ => break,
-                    };
-                    if s_base != base {
-                        break;
-                    }
-                    let new_min = min_off.min(s_off as i32);
-                    let new_max = max_end.max((s_off as i32) + (s_w.bytes() as i32));
-                    if new_max - new_min > 65536 {
-                        break;
-                    }
-                    min_off = new_min;
-                    max_end = new_max;
-                    run_count += 1;
-                    scan += 1;
-                    run_end_pc = scan;
-                }
-                let span = max_end - min_off;
-                e.emit(X64Insn::MovRR64(Reg::Rax, map_reg(base)));
-                if min_off != 0 {
-                    e.emit(X64Insn::AddImm64(Reg::Rax, min_off));
-                }
-                emit_checked_span_translate(e, true, span);
-                let mut cur = pc;
-                for _ in 0..run_count {
-                    match prog.insns[cur] {
-                        Some(SbpfInsn::Stx { w: wi, src: si, off: oi, .. }) => {
-                            emit_direct_store_reg(e, wi, map_reg(si), (oi as i32) - min_off);
+                emit_checked_span_translate(e, is_store, pc, run);
+                for access in &prog.insns[pc..pc + run.count] {
+                    match *access {
+                        Some(SbpfInsn::Ldx { w, dst, off, .. }) => {
+                            emit_direct_load(e, w, map_reg(dst), off as i32 - run.min_off);
                         }
-                        Some(SbpfInsn::StImm { w: wi, off: oi, imm: ii, .. }) => {
-                            emit_direct_store_imm(e, wi, ii, (oi as i32) - min_off);
+                        Some(SbpfInsn::Stx { w, src, off, .. }) => {
+                            emit_direct_store_reg(e, w, map_reg(src), off as i32 - run.min_off);
+                        }
+                        Some(SbpfInsn::StImm { w, off, imm, .. }) => {
+                            emit_direct_store_imm(e, w, imm, off as i32 - run.min_off);
                         }
                         _ => {}
                     }
-                    cur += 1;
                 }
                 rcx_is_r10_host = false;
-                pc = run_end_pc;
+                pc += run.count;
                 continue;
             }
             _ => {}
@@ -1773,6 +1727,15 @@ impl OptTraceScratch {
         }
         true
     }
+}
+
+/// The code of the trace that starts at `pc`, not linked to any other, and its number of blocks.
+#[cfg(not(all(target_arch = "x86_64", unix)))]
+pub(crate) fn compile_trace_at(prog: &VerifiedProgram, pc: usize) -> Option<(Vec<u8>, usize)> {
+    const NOTHING_COMPILED: &[u64] = &[];
+    let mut scratch = OptTraceScratch::new(0, 0);
+    let done = scratch.compile_trace(prog, pc, NOTHING_COMPILED, false);
+    done.then(|| (scratch.bytes, scratch.trace_pcs.len()))
 }
 
 /// Configuration for a Replay-Stage multi-program batch JIT cache (`ReplayBatchCache`).

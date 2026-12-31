@@ -15,8 +15,9 @@ use crate::builtins::{
 use crate::crypto::Sha256;
 use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
 use crate::memory::{
-    deserialize_parameters, serialize_parameters_into, InvokeAccount, RuntimeAccount,
-    MAX_CALL_DEPTH, MM_HEAP_START, MM_INPUT_START, MM_STACK_START, STACK_FRAME_SIZE,
+    deserialize_parameters, serialize_parameters_into, AccountFault, InputMap, InvokeAccount,
+    RuntimeAccount, MAX_CALL_DEPTH, MM_HEAP_START, MM_INPUT_START, MM_STACK_START,
+    STACK_FRAME_SIZE,
 };
 use crate::sbpf::{parse_elf, verify_loaded_elf, verify_program, VerifyError, Version};
 use crate::syscalls::{
@@ -889,6 +890,8 @@ impl SvmEngine {
             MM_STACK_START + STACK_FRAME_SIZE as u64
         };
 
+        let first_input_region =
+            InputMap::split(program_id, &mut ser, accounts, &jit_prog.verified.insns);
         ctx.regions = [
             JitRegion {
                 vaddr: MM_STACK_START,
@@ -896,12 +899,7 @@ impl SvmEngine {
                 host_ptr: stack_buf.as_mut_ptr() as u64,
                 writable: 1,
             },
-            JitRegion {
-                vaddr: MM_INPUT_START,
-                len: ser.buffer.len() as u64,
-                host_ptr: ser.buffer.as_mut_ptr() as u64,
-                writable: 1,
-            },
+            first_input_region,
             JitRegion {
                 vaddr: MM_HEAP_START,
                 len: heap_buf.len() as u64,
@@ -920,6 +918,7 @@ impl SvmEngine {
             },
         ];
         ctx.stack_bias = ctx.regions[0].host_ptr.wrapping_sub(ctx.regions[0].vaddr);
+        ctx.input_is_split = 1;
 
         let clock = self.clock;
         let rent = self.rent;
@@ -1060,8 +1059,23 @@ impl SvmEngine {
                 Err(ExecError::DivByZeroOrOverflow)
             }
             ExitCode::AccessViolation => {
-                *cu_remaining = 0;
-                Err(ExecError::AccessViolation)
+                // A syscall that fails costs what it has cost so far, a program fault everything.
+                if !ser.syscall_refused() {
+                    *cu_remaining = 0;
+                }
+                Err(match ser.account_fault() {
+                    None => ExecError::AccessViolation,
+                    Some(AccountFault::ReadonlyDataModified) => ExecError::ReadonlyDataModified,
+                    Some(AccountFault::ExternalAccountDataModified) => {
+                        ExecError::ExternalAccountDataModified
+                    }
+                    Some(AccountFault::AccountDataTooSmall) => {
+                        ExecError::Builtin(BuiltinError::AccountDataTooSmall)
+                    }
+                    Some(AccountFault::InvalidRealloc) => {
+                        ExecError::Builtin(BuiltinError::InvalidRealloc)
+                    }
+                })
             }
             ExitCode::CallDepthExceeded => {
                 *cu_remaining = 0;

@@ -2,11 +2,13 @@
 //!
 //! Matches Agave's `solana_program_runtime::serialization` bit-for-bit:
 //! - Region 0 (`0x2_0000_0000`): Stack (`64 * 4096 = 256 KiB` RW; `512 KiB` with V0 gaps)
-//! - Region 1 (`0x4_0000_0000`): Input buffer (serialized accounts + ix data + program_id, RW)
+//! - Region 1 (`0x4_0000_0000`): Input buffer (serialized accounts + ix data + program_id). The data of
+//!   each account is a region of its own (SIMD-0460): [`InputMap`]
 //! - Region 2 (`0x3_0000_0000`): Heap (`32 KiB` default, up to `256 KiB`, RW)
 //! - Region 3 (`0x0` in V3 / `0x1_0000_0000` in V0..V2): Rodata (RO)
 
-use crate::jit::JitRegion;
+use crate::jit::{JitContext, JitRegion};
+use crate::sbpf::{AccessRun, Insn};
 
 pub const MM_RODATA_START_V3: u64 = 0x0;
 pub const MM_PROGRAM_START: u64 = 0x1_0000_0000;
@@ -73,6 +75,8 @@ pub struct SerializedInput {
     /// Guest virtual address of the instruction data bytes (`MM_INPUT_START + ix_data_off`),
     /// passed in `r2` on VM entry per SIMD-0321 (`provide_instruction_data_offset_in_vm_r2`).
     pub instruction_data_vaddr: u64,
+    /// Set if the accounts are regions of their own; otherwise the input is one writable region.
+    pub regions: Option<InputMap>,
 }
 
 #[inline]
@@ -215,6 +219,7 @@ pub fn serialize_parameters_into(
         used_len,
         metas,
         instruction_data_vaddr: MM_INPUT_START + ix_data_off as u64,
+        regions: None,
     }
 }
 
@@ -335,6 +340,7 @@ pub fn serialize_parameters_zeroed_buf(
         used_len: total,
         metas,
         instruction_data_vaddr: MM_INPUT_START + ix_data_off as u64,
+        regions: None,
     }
 }
 
@@ -435,28 +441,29 @@ pub(crate) fn deserialize_accounts(
         ) as usize;
         let new_owner = &ser.buffer[meta.owner_off..meta.owner_off + 32];
 
+        // Agave sets the lamports first, then looks at the data.
+        let lamports_changed = new_lamports != acc.account.lamports;
+        let owned_by_program = &acc.account.owner == program_id;
+        if lamports_changed && !meta.is_writable {
+            return Err("ReadonlyLamportChange");
+        }
+        if new_lamports < acc.account.lamports && !owned_by_program {
+            return Err("ExternalAccountLamportSpend");
+        }
         if new_len > meta.original_data_len.saturating_add(MAX_PERMITTED_DATA_INCREASE) {
             return Err("InvalidRealloc: exceeded 10 KiB data growth");
         }
         let new_data = &ser.buffer[meta.data_off..meta.data_off + new_len];
 
-        let lamports_changed = new_lamports != acc.account.lamports;
         let owner_changed = new_owner != acc.account.owner.as_slice();
         let data_changed = new_data != acc.account.data.as_slice();
 
         if !meta.is_writable {
-            if lamports_changed {
-                return Err("ReadonlyLamportChange");
-            }
             if data_changed || owner_changed {
                 return Err("ReadonlyDataModified");
             }
             post_lamports_sum += acc.account.lamports as u128;
         } else {
-            let owned_by_program = &acc.account.owner == program_id;
-            if new_lamports < acc.account.lamports && !owned_by_program {
-                return Err("ExternalAccountLamportSpend");
-            }
             if data_changed && !owned_by_program {
                 return Err("ExternalAccountDataModified");
             }
@@ -522,9 +529,253 @@ pub(crate) fn deserialize_accounts(
     Ok(())
 }
 
+/// Largest data length of an account.
+const MAX_ACCOUNT_DATA_LEN: u64 = 10 * 1024 * 1024;
+
+/// A region of the input: the data of one account, or the bytes between two of them.
+#[derive(Debug, Clone, Copy)]
+struct InputRegion {
+    start: u64,
+    /// Bytes that can be accessed.
+    len: u64,
+    /// Bytes up to the next region.
+    reserved: u64,
+    writable: bool,
+    is_account: bool,
+}
+
+/// An access that a program or a syscall was refused.
+#[derive(Debug, Clone, Copy)]
+struct Fault {
+    addr: u64,
+    len: u64,
+    store: bool,
+}
+
+/// What Agave reports for a refused access to the address space of an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountFault {
+    /// A store to an account the instruction may not write.
+    ReadonlyDataModified,
+    /// A store to an account of another program.
+    ExternalAccountDataModified,
+    /// A load past the end of an account the program may not change.
+    AccountDataTooSmall,
+    /// An access past the end of an account the program may change.
+    InvalidRealloc,
+}
+
+/// The regions of a program's input (SIMD-0460, `virtual_address_space_adjustments`).
+///
+/// The data of every account is a region that is as long as the data, and is writable only if the
+/// program may change it. An access has to be inside one region. A store behind the data of a
+/// changeable account, but inside its 10 KiB of room to grow, makes the region longer, also when a
+/// syscall does it.
+#[derive(Debug, Clone)]
+pub struct InputMap {
+    regions: Vec<InputRegion>,
+    host: *mut u8,
+    insns: *const [Option<Insn>],
+    fault: Option<Fault>,
+    /// Whether a syscall ended the program.
+    syscall_refused: bool,
+}
+
+fn may_change_data(program_id: &[u8; 32], meta: &SerializedAccountMeta, owner: &[u8; 32]) -> bool {
+    meta.is_writable && owner == program_id
+}
+
+impl InputMap {
+    /// Splits `ser` into regions, for a program with the instructions `insns`, and returns the first
+    /// one. `insns` and the buffer must stay where they are as long as the program runs.
+    pub fn split(
+        program_id: &[u8; 32],
+        ser: &mut SerializedInput,
+        accounts: &[InvokeAccount],
+        insns: &[Option<Insn>],
+    ) -> JitRegion {
+        let mut regions = Vec::with_capacity(2 * ser.metas.len() + 1);
+        let mut end = 0;
+        let plain = |regions: &mut Vec<InputRegion>, start: u64, until: u64| {
+            regions.push(InputRegion {
+                start: MM_INPUT_START + start,
+                len: until - start,
+                reserved: until - start,
+                writable: true,
+                is_account: false,
+            })
+        };
+        for meta in ser.metas.iter().filter(|m| m.duplicate_of.is_none()) {
+            plain(&mut regions, end, meta.data_off as u64);
+            let reserved = (meta.original_data_len + MAX_PERMITTED_DATA_INCREASE) as u64;
+            let owner = &accounts[meta.original_index].account.owner;
+            regions.push(InputRegion {
+                start: MM_INPUT_START + meta.data_off as u64,
+                len: meta.original_data_len as u64,
+                reserved,
+                writable: may_change_data(program_id, meta, owner),
+                is_account: true,
+            });
+            end = meta.data_off as u64 + reserved;
+        }
+        plain(&mut regions, end, ser.used_len as u64);
+        let host = ser.buffer.as_mut_ptr();
+        let map = Self { regions, host, insns, fault: None, syscall_refused: false };
+        let first = map.window(0);
+        ser.regions = Some(map);
+        first
+    }
+
+    fn find(&self, addr: u64) -> Option<usize> {
+        self.regions.partition_point(|r| r.start <= addr).checked_sub(1)
+    }
+
+    fn fits(&self, index: usize, addr: u64, len: u64, store: bool) -> bool {
+        let r = &self.regions[index];
+        let end = (addr - r.start).checked_add(len);
+        end.is_some_and(|end| end <= r.len) && (r.writable || !store)
+    }
+
+    fn host_at(&self, addr: u64) -> u64 {
+        (self.host as u64).wrapping_add(addr.wrapping_sub(MM_INPUT_START))
+    }
+
+    /// The region of an access by the program or a syscall, longer than before if a store needs that.
+    fn access(&mut self, addr: u64, len: u64, store: bool) -> Option<usize> {
+        if let Some(i) = self.find(addr) {
+            if self.fits(i, addr, len, store) {
+                return Some(i);
+            }
+            let r = &mut self.regions[i];
+            let end = (addr - r.start).checked_add(len);
+            if store && r.is_account && r.writable && end.is_some_and(|end| end <= r.reserved) {
+                r.len = r.len.max(r.reserved.min(MAX_ACCOUNT_DATA_LEN));
+                if self.fits(i, addr, len, store) {
+                    return Some(i);
+                }
+            }
+        }
+        self.fault = Some(Fault { addr, len, store });
+        None
+    }
+
+    fn window(&self, index: usize) -> JitRegion {
+        let r = &self.regions[index];
+        JitRegion {
+            vaddr: r.start,
+            len: r.len,
+            host_ptr: self.host_at(r.start),
+            writable: r.writable as u64,
+        }
+    }
+
+    /// Answer generated code whose access is not inside `ctx.regions[1]`: make the region of the
+    /// access current, or refuse. Merged accesses are checked one by one, since each of them may be
+    /// in a region of its own; the regions are next to each other in host memory as well.
+    pub(crate) fn serve_miss(&mut self, ctx: &mut JitContext, store: bool) -> bool {
+        let (addr, span, tag) = (ctx.miss_addr, ctx.miss_span as u32, (ctx.miss_span >> 32) as u32);
+        let current = if tag == 0 {
+            self.access(addr, span as u64, store)
+        } else {
+            // SAFETY: the program outlives its map, see `split`.
+            let insns = unsafe { &*self.insns };
+            AccessRun::accesses(insns, tag)
+                .try_fold(0, |_, (off, len)| self.access(addr.wrapping_add(off), len, store))
+        };
+        let Some(current) = current else { return false };
+        ctx.regions[1] = self.window(current);
+        ctx.miss_host = self.host_at(addr);
+        true
+    }
+
+    /// To be called after every syscall.
+    pub(crate) fn end_syscall(&mut self, refused: bool) {
+        self.syscall_refused = refused;
+        if !refused {
+            // A syscall may go on after a refused access.
+            self.fault = None;
+        }
+    }
+}
+
+impl SerializedInput {
+    /// After a CPI, brings the regions of the passed accounts in line with what the callee left.
+    /// Returns the region that is current from now on, if the input is split.
+    pub(crate) fn refresh_regions(
+        &mut self,
+        program_id: &[u8; 32],
+        accounts: &[InvokeAccount],
+        passed: &[[u8; 32]],
+    ) -> Option<JitRegion> {
+        let map = self.regions.as_mut()?;
+        for meta in self.metas.iter().filter(|m| m.duplicate_of.is_none()) {
+            let acc = &accounts[meta.original_index];
+            if !passed.contains(&acc.key) {
+                continue;
+            }
+            if let Some(i) = map.find(MM_INPUT_START + meta.data_off as u64) {
+                map.regions[i].len = acc.account.data.len() as u64;
+                map.regions[i].writable = may_change_data(program_id, meta, &acc.account.owner);
+            }
+        }
+        Some(map.window(0))
+    }
+
+    /// Whether the program was ended by a syscall.
+    pub(crate) fn syscall_refused(&self) -> bool {
+        self.regions.as_ref().is_some_and(|map| map.syscall_refused)
+    }
+
+    /// Why the last access was refused, if it was to the address space of an account.
+    pub fn account_fault(&self) -> Option<AccountFault> {
+        let map = self.regions.as_ref()?;
+        let Fault { addr, len, store } = map.fault?;
+        let r = &map.regions[map.find(addr)?];
+        if !r.is_account || addr.saturating_add(len) > r.start + r.reserved {
+            return None;
+        }
+        let off = (r.start - MM_INPUT_START) as usize;
+        let mut metas = self.metas.iter().filter(|m| m.duplicate_of.is_none());
+        let writable_account = metas.any(|m| m.data_off == off && m.is_writable);
+        Some(match (store, r.writable) {
+            (_, true) => AccountFault::InvalidRealloc,
+            (false, false) => AccountFault::AccountDataTooSmall,
+            (true, false) if writable_account => AccountFault::ExternalAccountDataModified,
+            (true, false) => AccountFault::ReadonlyDataModified,
+        })
+    }
+}
+
+/// Host address of `len` bytes at `vaddr`, by the same rules as generated code.
+fn translate_guest(ctx: &JitContext, vaddr: u64, len: usize, write: bool) -> Option<u64> {
+    let len = len as u64;
+    // SAFETY: syscalls run with `user_data` set, and use the map only here and after a CPI.
+    let mut map = unsafe {
+        let state = ctx.user_data as *mut crate::syscalls::SyscallState<'_>;
+        (*std::ptr::addr_of_mut!((*(*state).ser_input).regions)).as_mut()
+    };
+    if let Some(map) = map.as_mut().filter(|_| vaddr >> 32 == MM_INPUT_START >> 32) {
+        // `regions[1]` may now be shorter than its region, but never longer.
+        return map.access(vaddr, len, write).map(|_| map.host_at(vaddr));
+    }
+    let regions = if write { &ctx.regions[..3] } else { &ctx.regions[..] };
+    let hit = regions.iter().enumerate().find(|(i, r)| {
+        // With a map, `regions[1]` is only a part of the input.
+        !(map.is_some() && *i == 1)
+            && (!write || r.writable != 0)
+            && r.host_ptr != 0
+            && vaddr >= r.vaddr
+            && (vaddr - r.vaddr).checked_add(len).is_some_and(|end| end <= r.len)
+    });
+    if let (None, Some(map)) = (hit, map) {
+        map.fault = Some(Fault { addr: vaddr, len, store: write });
+    }
+    hit.map(|(_, r)| r.host_ptr + (vaddr - r.vaddr))
+}
+
 /// Safe guest virtual-to-host translator used by syscalls (matches JIT inline bounds checks 1:1).
 pub fn translate_guest_slice<'a>(
-    regions: &[JitRegion; 4],
+    ctx: &JitContext,
     vaddr: u64,
     len: usize,
     write: bool,
@@ -532,48 +783,21 @@ pub fn translate_guest_slice<'a>(
     if len == 0 {
         return Some(&[]);
     }
-    let indices: &[usize] = if write { &[0, 1, 2] } else { &[0, 1, 2, 3] };
-    for &idx in indices {
-        let r = regions[idx];
-        if write && r.writable == 0 {
-            continue;
-        }
-        if vaddr >= r.vaddr {
-            let off = vaddr - r.vaddr;
-            if let Some(end) = off.checked_add(len as u64) {
-                if end <= r.len && r.host_ptr != 0 {
-                    let ptr = (r.host_ptr + off) as *const u8;
-                    return Some(unsafe { std::slice::from_raw_parts(ptr, len) });
-                }
-            }
-        }
-    }
-    None
+    let host = translate_guest(ctx, vaddr, len, write)?;
+    // SAFETY: the range is inside a region.
+    Some(unsafe { std::slice::from_raw_parts(host as *const u8, len) })
 }
 
 /// Mutable variant of `translate_guest_slice` for writable guest buffers.
 pub fn translate_guest_slice_mut<'a>(
-    regions: &[JitRegion; 4],
+    ctx: &JitContext,
     vaddr: u64,
     len: usize,
 ) -> Option<&'a mut [u8]> {
     if len == 0 {
         return Some(&mut []);
     }
-    for idx in 0..3 {
-        let r = regions[idx];
-        if r.writable == 0 {
-            continue;
-        }
-        if vaddr >= r.vaddr {
-            let off = vaddr - r.vaddr;
-            if let Some(end) = off.checked_add(len as u64) {
-                if end <= r.len && r.host_ptr != 0 {
-                    let ptr = (r.host_ptr + off) as *mut u8;
-                    return Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) });
-                }
-            }
-        }
-    }
-    None
+    let host = translate_guest(ctx, vaddr, len, true)?;
+    // SAFETY: the range is inside a writable region.
+    Some(unsafe { std::slice::from_raw_parts_mut(host as *mut u8, len) })
 }

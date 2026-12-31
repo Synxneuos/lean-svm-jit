@@ -664,7 +664,7 @@ fn test_all_syscalls_exact_cu_matrix() {
         let payer = Keypair::new();
         let acc = Account {
             lamports: 10_000_000,
-            data: vec![0x11u8; 256],
+            data: vec![0x11u8; 1024],
             owner: prog_id,
             executable: false,
             rent_epoch: 0,

@@ -35,9 +35,25 @@ fn show() -> Vec<u8> {
         text.extend(off.to_le_bytes());
         text.extend(imm.to_le_bytes());
     };
-    op(0x79, 2, 1, 88, 0); // r2 = data length
+    // The data is a memory region of its own, so gather both parts on the heap.
+    op(0xbf, 6, 1, 0, 0); // r6 = input
+    op(0x79, 7, 1, 88, 0); // r7 = data length
+    op(0x18, 1, 0, 0, 0);
+    op(0, 0, 0, 0, 3);
+    op(0xbf, 2, 6, 0, 0);
+    op(0x07, 2, 0, 0, 48); // where the owner is
+    op(0xb7, 3, 0, 0, 48);
+    op(0x85, 0, 0, 0, murmur3_32(b"sol_memcpy_") as i32);
+    op(0x18, 1, 0, 0, 48);
+    op(0, 0, 0, 0, 3);
+    op(0xbf, 2, 6, 0, 0);
+    op(0x07, 2, 0, 0, 96); // where the data is
+    op(0xbf, 3, 7, 0, 0);
+    op(0x85, 0, 0, 0, murmur3_32(b"sol_memcpy_") as i32);
+    op(0x18, 1, 0, 0, 0);
+    op(0, 0, 0, 0, 3);
+    op(0xbf, 2, 7, 0, 0);
     op(0x07, 2, 0, 0, 48);
-    op(0x07, 1, 0, 0, 48); // r1 = where the owner is
     op(0x85, 0, 0, 0, murmur3_32(b"sol_set_return_data") as i32);
     op(0xb7, 0, 0, 0, 0);
     op(0x95, 0, 0, 0, 0);

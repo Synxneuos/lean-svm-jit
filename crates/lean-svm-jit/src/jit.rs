@@ -29,6 +29,14 @@ pub const CTX_REGS_OFF: i32 = 56;
 pub const CTX_REGIONS_OFF: i32 = 144;
 pub const CTX_FRAMES_OFF: i32 = 272;
 pub const CTX_STACK_BIAS_OFF: i32 = 3352;
+pub const CTX_INPUT_IS_SPLIT_OFF: i32 = 3360;
+pub const CTX_MISS_ADDR_OFF: i32 = 3368;
+pub const CTX_MISS_SPAN_OFF: i32 = 3376;
+pub const CTX_MISS_HOST_OFF: i32 = 3384;
+
+/// `syscall_hash` of the calls that ask for another window of the input (no `u32` hash is this big).
+pub const INPUT_MISS_LOAD: u64 = -1i64 as u64;
+pub const INPUT_MISS_STORE: u64 = -2i64 as u64;
 
 pub const REGION_STRIDE: i32 = 32;
 pub const FRAME_STRIDE: i32 = 48;
@@ -106,6 +114,15 @@ pub struct JitContext {
     /// Precomputed `regions[0].host_ptr.wrapping_sub(regions[0].vaddr)` for statically-proven
     /// zero-branch `r10` stack-frame accesses (offset 3352; preserves all Lean offsets 0..3344).
     pub stack_bias: u64,
+    /// 1 if `regions[1]` is only the input region used last, and generated code has to ask the
+    /// trampoline for the right one when an access is not inside it ([`crate::memory::InputMap`]).
+    /// 0 if `regions[1]` is the whole input.
+    pub input_is_split: u64, // offset 3360
+    /// Address, span and (as the answer) host address of an access outside of `regions[1]`.
+    /// Bits 32.. of the span name the merged accesses, see `sbpf::AccessRun::tag`.
+    pub miss_addr: u64, // offset 3368
+    pub miss_span: u64, // offset 3376
+    pub miss_host: u64, // offset 3384
 }
 
 impl Default for JitContext {
@@ -124,6 +141,10 @@ impl Default for JitContext {
             frames: [JitCallFrame::default(); 64],
             user_data: std::ptr::null_mut(),
             stack_bias: 0,
+            input_is_split: 0,
+            miss_addr: 0,
+            miss_span: 0,
+            miss_host: 0,
         }
     }
 }
@@ -308,6 +329,59 @@ fn emit_epilogue_and_traps(e: &mut Emitter) {
         e.emit(X64Insn::StoreMemImm32(Reg::R15, CTX_EXIT_CODE_OFF, code as i32));
         e.jmp(LBL_EPILOGUE);
     }
+}
+
+/// Guest registers a host call may change (`rbp` because the call sets up a frame pointer).
+const CALL_CLOBBERED_REGS: [(i32, Reg); 7] = [
+    (0, Reg::R8),
+    (1, Reg::Rdi),
+    (2, Reg::Rsi),
+    (3, Reg::R9),
+    (4, Reg::R10),
+    (5, Reg::R11),
+    (10, Reg::Rbp),
+];
+
+/// Ask the host for the input region of the access at `rax` with span `rcx`.
+///
+/// Expects a 16-byte aligned `rsp`, `frame` bytes below the saved `rbp`. Leaves `eax != 0` with the
+/// flags of `test eax, eax` if the access is refused, and all guest registers as they were.
+pub(crate) fn input_miss_call(is_store: bool, frame: i32) -> [X64Insn; 23] {
+    let save = |i: usize| {
+        let (r, x) = CALL_CLOBBERED_REGS[i];
+        X64Insn::Store64(Reg::R15, x, CTX_REGS_OFF + r * 8)
+    };
+    let load = |i: usize| {
+        let (r, x) = CALL_CLOBBERED_REGS[i];
+        X64Insn::Load64(x, Reg::R15, CTX_REGS_OFF + r * 8)
+    };
+    let kind = if is_store { INPUT_MISS_STORE } else { INPUT_MISS_LOAD };
+    [
+        X64Insn::Store64(Reg::R15, Reg::Rax, CTX_MISS_ADDR_OFF),
+        X64Insn::Store64(Reg::R15, Reg::Rcx, CTX_MISS_SPAN_OFF),
+        X64Insn::StoreMemImm64(Reg::R15, CTX_SYSCALL_OFF, kind as i32),
+        save(0),
+        save(1),
+        save(2),
+        save(3),
+        save(4),
+        save(5),
+        save(6),
+        X64Insn::LeaDisp64(Reg::Rbp, Reg::Rsp, frame),
+        X64Insn::MovRR64(Reg::Rdi, Reg::R15),
+        X64Insn::Load64(Reg::Rax, Reg::R15, CTX_TRAMPOLINE_OFF),
+        X64Insn::CallReg(Reg::Rax),
+        load(0),
+        load(1),
+        load(2),
+        load(3),
+        load(4),
+        load(5),
+        load(6),
+        // The answer; of no use if the access is refused.
+        X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_MISS_HOST_OFF),
+        X64Insn::TestRR32(Reg::Rax, Reg::Rax),
+    ]
 }
 
 fn emit_checked_mem_access_list(e: &mut Emitter, is_store: bool, w: MemWidth, body: &[X64Insn]) {
@@ -1311,7 +1385,7 @@ struct LazyJitState {
     #[cfg(all(target_arch = "x86_64", unix))]
     engine: crate::opt_jit::LazyProgramEngine,
     #[cfg(not(all(target_arch = "x86_64", unix)))]
-    lazy_blocks: HashMap<usize, std::sync::Arc<CompiledUnit>>,
+    lazy_traces: HashMap<usize, std::sync::Arc<CompiledUnit>>,
 }
 
 /// Complete JIT-backed program engine supporting BOTH `JitMode::Eager` and `JitMode::OnTheFly`
@@ -1357,7 +1431,7 @@ impl JitProgram {
                     JitMode::OnTheFly => num_slots,
                 }),
                 #[cfg(not(all(target_arch = "x86_64", unix)))]
-                lazy_blocks: HashMap::new(),
+                lazy_traces: HashMap::new(),
             }),
             blocks_compiled: std::sync::atomic::AtomicUsize::new(blocks_compiled),
         })
@@ -1378,7 +1452,7 @@ impl JitProgram {
         }
         #[cfg(not(all(target_arch = "x86_64", unix)))]
         {
-            st.lazy_blocks.clear();
+            st.lazy_traces.clear();
         }
         self.blocks_compiled.store(0, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1463,26 +1537,22 @@ impl JitProgram {
                         }
                         let unit = {
                             let mut st = self.lazy.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(u) = st.lazy_blocks.get(&cur_pc) {
+                            if let Some(u) = st.lazy_traces.get(&cur_pc) {
                                 std::sync::Arc::clone(u)
                             } else {
-                                let blk = match self.verified.pc_to_block[cur_pc] {
-                                    Some(blk_idx) => self.verified.blocks[blk_idx],
-                                    None => {
-                                        if self.verified.insns[cur_pc].is_none() {
-                                            ctx.exit_code = ExitCode::InvalidCallTarget as u32;
-                                            return Ok(ExitCode::InvalidCallTarget);
-                                        }
-                                        self.build_adhoc_block(cur_pc)
-                                    }
+                                let trace = crate::opt_jit::compile_trace_at(&self.verified, cur_pc);
+                                let Some((bytes, blocks)) = trace else {
+                                    ctx.exit_code = ExitCode::InvalidCallTarget as u32;
+                                    return Ok(ExitCode::InvalidCallTarget);
                                 };
-                                let asm = compile_basic_block(&self.verified, blk);
+                                // Every other trace is entered from this loop.
+                                let asm = AssembledCode { bytes, pc_offsets: vec![None; self.verified.num_slots] };
                                 let u = std::sync::Arc::new(
                                     CompiledUnit::from_assembled(asm).expect("lazy unit creation"),
                                 );
-                                st.lazy_blocks.insert(cur_pc, std::sync::Arc::clone(&u));
+                                st.lazy_traces.insert(cur_pc, std::sync::Arc::clone(&u));
                                 self.blocks_compiled
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    .fetch_add(blocks, std::sync::atomic::Ordering::Relaxed);
                                 u
                             }
                         };
@@ -1495,30 +1565,6 @@ impl JitProgram {
                     }
                 }
             }
-        }
-    }
-
-    #[cfg(not(all(target_arch = "x86_64", unix)))]
-    fn build_adhoc_block(&self, start_pc: usize) -> BasicBlock {
-        let mut cur = start_pc;
-        let mut count = 0usize;
-        while cur < self.verified.num_slots {
-            if let Some(insn) = self.verified.insns[cur] {
-                count += 1;
-                cur += insn.slots();
-                if insn.is_block_terminator()
-                    || (cur < self.verified.num_slots && self.verified.is_leader[cur])
-                {
-                    break;
-                }
-            } else {
-                cur += 1;
-            }
-        }
-        BasicBlock {
-            start_pc,
-            end_pc: cur,
-            insn_count: count,
         }
     }
 }
