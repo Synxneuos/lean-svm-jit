@@ -6,11 +6,12 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::builtins::{
-    changed_program, execute_builtin_typed, is_builtin_program, program_code, programdata_of, ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ATA_PROGRAM_ID,
+    changed_program, execute_builtin_typed, is_builtin_program, program_code, programdata_of,
+    ADDRESS_LOOKUP_TABLE_PROGRAM_ELF, ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ATA_PROGRAM_ID,
     BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID, INCINERATOR_ID,
     PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_ATA_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ELF,
     SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
-    SYSVAR_OWNER_ID, SYSVAR_RENT_ID,
+    SYSVAR_OWNER_ID, SYSVAR_RENT_ID, SYSVAR_SLOT_HASHES_ID,
 };
 use crate::crypto::Sha256;
 use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
@@ -340,6 +341,27 @@ fn bundled_ata_program(mode: JitMode) -> Arc<JitProgram> {
     .clone()
 }
 
+/// Cached compiled real mainnet Address Lookup Table program (`address_lookup_table.so`) instances
+/// keyed by `JitMode`, like the other bundled programs.
+fn bundled_lookup_table_program(mode: JitMode) -> Arc<JitProgram> {
+    static ALT_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    static ALT_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    let slot = match mode {
+        JitMode::OnTheFly => &ALT_ONTHEFLY,
+        JitMode::Eager => &ALT_EAGER,
+    };
+    slot.get_or_init(|| {
+        let elf = parse_elf(ADDRESS_LOOKUP_TABLE_PROGRAM_ELF)
+            .expect("bundled address_lookup_table.so must be valid ELF");
+        let verified = verify_loaded_elf(&elf)
+            .expect("bundled address_lookup_table.so must pass sBPF verification");
+        let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, mode)
+            .expect("bundled address_lookup_table.so must JIT-compile cleanly");
+        Arc::new(jit_prog)
+    })
+    .clone()
+}
+
 /// Core zero-dependency transaction & program execution engine (usable directly in a validator
 /// with `--no-default-features` — zero external Cargo dependencies!).
 pub struct SvmEngine {
@@ -360,6 +382,7 @@ pub struct SvmEngine {
     custom_spl_token: bool,
     custom_spl_token_2022: bool,
     custom_ata: bool,
+    custom_lookup_table: bool,
     stack_pool: Vec<Vec<u8>>,
     heap_pool: Vec<Vec<u8>>,
     input_pool: Vec<Vec<u8>>,
@@ -391,6 +414,7 @@ impl SvmEngine {
             custom_spl_token: false,
             custom_spl_token_2022: false,
             custom_ata: false,
+            custom_lookup_table: false,
             stack_pool: Vec::new(),
             heap_pool: Vec::new(),
             input_pool: Vec::new(),
@@ -401,6 +425,7 @@ impl SvmEngine {
         engine.install_bundled_spl_token(engine.jit_mode);
         engine.install_bundled_spl_token_2022(engine.jit_mode);
         engine.install_bundled_ata(engine.jit_mode);
+        engine.install_bundled_lookup_table(engine.jit_mode);
         engine
     }
 
@@ -423,6 +448,10 @@ impl SvmEngine {
             if !self.custom_ata {
                 self.programs
                     .insert(ATA_PROGRAM_ID, bundled_ata_program(mode));
+            }
+            if !self.custom_lookup_table {
+                self.programs
+                    .insert(ADDRESS_LOOKUP_TABLE_PROGRAM_ID, bundled_lookup_table_program(mode));
             }
         }
     }
@@ -474,6 +503,25 @@ impl SvmEngine {
         prog_acc_data[4..36].copy_from_slice(&pd_hash);
         self.accounts.insert(
             ATA_PROGRAM_ID,
+            RuntimeAccount {
+                lamports: self.rent.minimum_balance(36).max(1),
+                data: prog_acc_data.to_vec(),
+                owner: BPF_LOADER_UPGRADEABLE_ID,
+                executable: true,
+                rent_epoch: 0,
+            },
+        );
+    }
+
+    fn install_bundled_lookup_table(&mut self, mode: JitMode) {
+        self.programs
+            .insert(ADDRESS_LOOKUP_TABLE_PROGRAM_ID, bundled_lookup_table_program(mode));
+        let mut prog_acc_data = [0u8; 36];
+        prog_acc_data[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let pd_hash = Sha256::hash_slices(&[b"programdata", &ADDRESS_LOOKUP_TABLE_PROGRAM_ID]);
+        prog_acc_data[4..36].copy_from_slice(&pd_hash);
+        self.accounts.insert(
+            ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
             RuntimeAccount {
                 lamports: self.rent.minimum_balance(36).max(1),
                 data: prog_acc_data.to_vec(),
@@ -548,6 +596,8 @@ impl SvmEngine {
             self.custom_spl_token_2022 = true;
         } else if program_id == ATA_PROGRAM_ID {
             self.custom_ata = true;
+        } else if program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+            self.custom_lookup_table = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
         Ok(())
@@ -614,6 +664,8 @@ impl SvmEngine {
             self.custom_spl_token_2022 = true;
         } else if program_id == ATA_PROGRAM_ID {
             self.custom_ata = true;
+        } else if program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+            self.custom_lookup_table = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
         self.accounts.insert(
@@ -696,8 +748,6 @@ impl SvmEngine {
             }
             let pre_cost = if *program_id == SYSTEM_PROGRAM_ID || *program_id == COMPUTE_BUDGET_PROGRAM_ID {
                 150u64
-            } else if *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-                750u64
             } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
                 2_370u64
             } else if *program_id == ED25519_PROGRAM_ID {
@@ -922,6 +972,7 @@ impl SvmEngine {
 
         let clock = self.clock;
         let rent = self.rent;
+        let slot_hashes = self.accounts.get(&SYSVAR_SLOT_HASHES_ID).map(|account| account.data.clone());
 
         let mut cpi_exec_err: Option<ExecError> = None;
         let mut cpi_closure = |callee_pid: &[u8; 32],
@@ -1007,6 +1058,7 @@ impl SvmEngine {
             stack_height,
             clock,
             rent,
+            slot_hashes,
             logs,
             return_data,
             caller_accounts: accounts,

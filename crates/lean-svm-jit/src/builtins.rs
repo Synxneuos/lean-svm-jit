@@ -1,16 +1,15 @@
 //! Succinct, zero-dependency Solana native built-in programs:
 //! - System Program (`11111111111111111111111111111111`)
 //! - Compute Budget Program (`ComputeBudget111111111111111111111111111111`)
-//! - Ed25519SigVerify Precompile, Address Lookup Table, BPF Loader Upgradeable
+//! - Ed25519SigVerify Precompile, BPF Loader Upgradeable
 //!
 //! Bundled real mainnet sBPF ELFs automatically deployed by `SvmEngine::new()`:
 //! - SPL Token Program (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`): `pinocchio_token_program.so`
 //! - SPL Token-2022 Program (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`): `spl_token_2022.so`
 //! - Associated Token Account Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`): `spl_associated_token_account.so`
+//! - Address Lookup Table Program (`AddressLookupTab1e1111111111111111111111111`): `address_lookup_table.so`
 
-use crate::crypto::{
-    create_program_address, ed25519_verify, find_program_address, is_on_ed25519_curve, Sha256,
-};
+use crate::crypto::{ed25519_verify, find_program_address, is_on_ed25519_curve, Sha256};
 use crate::memory::InvokeAccount;
 use crate::runtime::{BuiltinError, ExecError};
 use crate::sbpf::{parse_elf, verify_loaded_elf};
@@ -74,6 +73,11 @@ pub const ADDRESS_LOOKUP_TABLE_PROGRAM_ID: [u8; 32] = [
     2, 119, 166, 175, 151, 51, 155, 122, 200, 141, 24, 146, 201, 4, 70, 245, 0, 2, 48, 146, 102,
     246, 46, 83, 193, 24, 36, 73, 130, 0, 0, 0,
 ];
+
+/// Real Solana mainnet Address Lookup Table program (`address_lookup_table.so`) sBPF ELF binary,
+/// automatically deployed at `ADDRESS_LOOKUP_TABLE_PROGRAM_ID` by `SvmEngine::new()`.
+pub const ADDRESS_LOOKUP_TABLE_PROGRAM_ELF: &[u8] =
+    include_bytes!("../programs/address_lookup_table.so");
 
 /// `SysvarC1ock11111111111111111111111111111111`
 pub const SYSVAR_CLOCK_ID: [u8; 32] = [
@@ -158,7 +162,6 @@ pub fn is_builtin_program(program_id: &[u8; 32]) -> bool {
     *program_id == SYSTEM_PROGRAM_ID
         || *program_id == COMPUTE_BUDGET_PROGRAM_ID
         || *program_id == ED25519_PROGRAM_ID
-        || *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID
         || *program_id == BPF_LOADER_UPGRADEABLE_ID
 }
 
@@ -226,10 +229,6 @@ pub(crate) fn execute_builtin_typed(
     } else if *program_id == ED25519_PROGRAM_ID {
         verify_ed25519_precompile(data, tx_ix_datas)
             .map(|()| 0)
-            .map_err(ExecError::from_program_return)
-    } else if *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-        exec_address_lookup_table_program(accounts, data, slot, rent)
-            .map(|()| 750)
             .map_err(ExecError::from_program_return)
     } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
         exec_bpf_loader_upgradeable(accounts, data, slot, rent)
@@ -939,303 +938,38 @@ pub fn verify_ed25519_precompile(data: &[u8], tx_ix_datas: &[&[u8]]) -> Result<(
 }
 
 // ============================================================================
-// Address Lookup Table Builtin (`AddressLookupTab1e1111111111111111111111111`)
+// Address lookup tables, as far as a transaction reads them
 // ============================================================================
 
+#[cfg(feature = "litesvm-compat")]
 const LOOKUP_TABLE_META_SIZE: usize = 56;
-const LOOKUP_TABLE_MAX_ADDRESSES: usize = 256;
-
-#[derive(Clone, Copy)]
-struct AltMeta {
-    deactivation_slot: u64,
-    last_extended_slot: u64,
-    last_extended_slot_start_index: u8,
-    authority: Option<[u8; 32]>,
-}
-
-fn parse_alt_meta(data: &[u8]) -> Result<AltMeta, u64> {
-    if data.len() < LOOKUP_TABLE_META_SIZE || (data.len() - LOOKUP_TABLE_META_SIZE) % 32 != 0 {
-        return Err(4u64 << 32); // InvalidAccountData
-    }
-    let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
-    if disc != 1 {
-        return Err(4u64 << 32);
-    }
-    let deactivation_slot = u64::from_le_bytes(data[4..12].try_into().unwrap());
-    let last_extended_slot = u64::from_le_bytes(data[12..20].try_into().unwrap());
-    let last_extended_slot_start_index = data[20];
-    let authority = match data[21] {
-        0 => None,
-        1 => {
-            let mut k = [0u8; 32];
-            k.copy_from_slice(&data[22..54]);
-            Some(k)
-        }
-        _ => return Err(4u64 << 32),
-    };
-    Ok(AltMeta {
-        deactivation_slot,
-        last_extended_slot,
-        last_extended_slot_start_index,
-        authority,
-    })
-}
 
 /// The addresses of a lookup table that a transaction may use at `slot`. A deactivated table works
 /// for as long as its slot is among the last 512, which on mainnet is the length of `SlotHashes`.
 #[cfg(feature = "litesvm-compat")]
 pub(crate) fn active_lookup_addresses(data: &[u8], slot: u64) -> Result<&[[u8; 32]], ExecError> {
-    let meta = parse_alt_meta(data).map_err(|_| ExecError::InvalidAddressLookupTableData)?;
-    let since = slot.checked_sub(meta.deactivation_slot);
-    if meta.deactivation_slot != u64::MAX && !since.is_some_and(|slots| slots <= 512) {
+    // An open table (tag 1) whose authority is an `Option`
+    if data.len() < LOOKUP_TABLE_META_SIZE
+        || (data.len() - LOOKUP_TABLE_META_SIZE) % 32 != 0
+        || data[..4] != 1u32.to_le_bytes()
+        || data[21] > 1
+    {
+        return Err(ExecError::InvalidAddressLookupTableData);
+    }
+    let deactivation_slot = u64::from_le_bytes(data[4..12].try_into().unwrap());
+    let last_extended_slot = u64::from_le_bytes(data[12..20].try_into().unwrap());
+    let since = slot.checked_sub(deactivation_slot);
+    if deactivation_slot != u64::MAX && !since.is_some_and(|slots| slots <= 512) {
         return Err(ExecError::AddressLookupTableNotFound);
     }
     let (addresses, _) = data[LOOKUP_TABLE_META_SIZE..].as_chunks::<32>();
-    if slot > meta.last_extended_slot {
+    if slot > last_extended_slot {
         return Ok(addresses);
     }
     // What was added in this slot does not count yet.
     addresses
-        .get(..meta.last_extended_slot_start_index as usize)
+        .get(..data[20] as usize)
         .ok_or(ExecError::InvalidAddressLookupTableIndex)
-}
-
-fn write_alt_meta(data: &mut [u8], meta: AltMeta) -> Result<(), u64> {
-    if data.len() < LOOKUP_TABLE_META_SIZE {
-        return Err(4u64 << 32);
-    }
-    data[..LOOKUP_TABLE_META_SIZE].fill(0);
-    data[0..4].copy_from_slice(&1u32.to_le_bytes());
-    data[4..12].copy_from_slice(&meta.deactivation_slot.to_le_bytes());
-    data[12..20].copy_from_slice(&meta.last_extended_slot.to_le_bytes());
-    data[20] = meta.last_extended_slot_start_index;
-    if let Some(auth) = meta.authority {
-        data[21] = 1;
-        data[22..54].copy_from_slice(&auth);
-    } else {
-        data[21] = 0;
-    }
-    Ok(())
-}
-
-fn exec_address_lookup_table_program(
-    accounts: &mut [InvokeAccount],
-    data: &[u8],
-    slot: u64,
-    rent: &RentData,
-) -> Result<(), u64> {
-    if data.len() < 4 {
-        return Err(3u64 << 32);
-    }
-    let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
-    match disc {
-        // 0: CreateLookupTable { recent_slot: u64, bump_seed: u8 }
-        0 => {
-            if data.len() < 4 + 8 + 1 || accounts.len() < 3 {
-                return Err(3u64 << 32);
-            }
-            let recent_slot = u64::from_le_bytes(data[4..12].try_into().unwrap());
-            let bump_seed = data[12];
-            if !accounts[2].is_signer {
-                return Err(8u64 << 32); // MissingRequiredSignature
-            }
-            let authority_key = accounts[1].key;
-            let table_key = accounts[0].key;
-            let derived = create_program_address(
-                &[&authority_key, &recent_slot.to_le_bytes(), &[bump_seed]],
-                &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-            )
-            .ok_or(2u64 << 32)?;
-            if table_key != derived {
-                return Err(2u64 << 32); // InvalidArgument
-            }
-            // Mainnet `relax_authority_signer_check_for_lookup_table_creation`: idempotent if already owned by ALT
-            if accounts[0].account.owner == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-                return Ok(());
-            }
-            if !accounts[0].is_writable {
-                return Err(5);
-            }
-            let required = rent
-                .minimum_balance(LOOKUP_TABLE_META_SIZE)
-                .max(1)
-                .saturating_sub(accounts[0].account.lamports);
-            if required > 0 {
-                sys_transfer_verified(accounts, 2, 0, required).map_err(exec_error_to_code)?;
-            }
-            if !accounts[0].account.data.is_empty() || accounts[0].account.owner != SYSTEM_PROGRAM_ID {
-                return Err(1u64 << 32);
-            }
-            accounts[0].account.data = vec![0u8; LOOKUP_TABLE_META_SIZE];
-            accounts[0].account.owner = ADDRESS_LOOKUP_TABLE_PROGRAM_ID;
-            write_alt_meta(
-                &mut accounts[0].account.data,
-                AltMeta {
-                    deactivation_slot: u64::MAX,
-                    last_extended_slot: 0,
-                    last_extended_slot_start_index: 0,
-                    authority: Some(authority_key),
-                },
-            )
-        }
-        // 1: FreezeLookupTable
-        1 => {
-            if accounts.len() < 2 {
-                return Err(11u64 << 32);
-            }
-            if accounts[0].account.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-                return Err(23u64 << 32);
-            }
-            if !accounts[1].is_signer {
-                return Err(8u64 << 32);
-            }
-            let authority_key = accounts[1].key;
-            let mut meta = parse_alt_meta(&accounts[0].account.data)?;
-            if meta.authority.is_none() {
-                return Err(25u64 << 32); // Immutable
-            }
-            if meta.authority != Some(authority_key) {
-                return Err(26u64 << 32); // IncorrectAuthority
-            }
-            if meta.deactivation_slot != u64::MAX {
-                return Err(2u64 << 32);
-            }
-            let num_addrs = (accounts[0].account.data.len() - LOOKUP_TABLE_META_SIZE) / 32;
-            if num_addrs == 0 {
-                return Err(3u64 << 32);
-            }
-            if !accounts[0].is_writable {
-                return Err(5);
-            }
-            meta.authority = None;
-            write_alt_meta(&mut accounts[0].account.data, meta)
-        }
-        // 2: ExtendLookupTable { new_addresses: Vec<Pubkey> }
-        2 => {
-            if data.len() < 12 || accounts.len() < 2 {
-                return Err(3u64 << 32);
-            }
-            let count = u64::from_le_bytes(data[4..12].try_into().unwrap()) as usize;
-            if count == 0 || data.len() < 12 + count.saturating_mul(32) {
-                return Err(3u64 << 32);
-            }
-            if accounts[0].account.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-                return Err(23u64 << 32);
-            }
-            if !accounts[1].is_signer {
-                return Err(8u64 << 32);
-            }
-            if !accounts[0].is_writable {
-                return Err(5);
-            }
-            let authority_key = accounts[1].key;
-            let mut meta = parse_alt_meta(&accounts[0].account.data)?;
-            if meta.authority.is_none() {
-                return Err(25u64 << 32);
-            }
-            if meta.authority != Some(authority_key) {
-                return Err(26u64 << 32);
-            }
-            if meta.deactivation_slot != u64::MAX {
-                return Err(2u64 << 32);
-            }
-            let cur_addrs = (accounts[0].account.data.len() - LOOKUP_TABLE_META_SIZE) / 32;
-            if cur_addrs >= LOOKUP_TABLE_MAX_ADDRESSES {
-                return Err(2u64 << 32);
-            }
-            let new_addrs = cur_addrs.saturating_add(count);
-            if new_addrs > LOOKUP_TABLE_MAX_ADDRESSES {
-                return Err(3u64 << 32);
-            }
-            if slot != meta.last_extended_slot {
-                meta.last_extended_slot = slot;
-                meta.last_extended_slot_start_index = cur_addrs as u8;
-            }
-            write_alt_meta(&mut accounts[0].account.data, meta)?;
-            accounts[0]
-                .account
-                .data
-                .extend_from_slice(&data[12..12 + count * 32]);
-            let new_len = accounts[0].account.data.len();
-            let required = rent
-                .minimum_balance(new_len)
-                .max(1)
-                .saturating_sub(accounts[0].account.lamports);
-            if required > 0 {
-                if accounts.len() < 3 || !accounts[2].is_signer {
-                    return Err(8u64 << 32);
-                }
-                sys_transfer_verified(accounts, 2, 0, required).map_err(exec_error_to_code)?;
-            }
-            Ok(())
-        }
-        // 3: DeactivateLookupTable
-        3 => {
-            if accounts.len() < 2 {
-                return Err(11u64 << 32);
-            }
-            if accounts[0].account.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-                return Err(23u64 << 32);
-            }
-            if !accounts[1].is_signer {
-                return Err(8u64 << 32);
-            }
-            if !accounts[0].is_writable {
-                return Err(5);
-            }
-            let authority_key = accounts[1].key;
-            let mut meta = parse_alt_meta(&accounts[0].account.data)?;
-            if meta.authority.is_none() {
-                return Err(25u64 << 32);
-            }
-            if meta.authority != Some(authority_key) {
-                return Err(26u64 << 32);
-            }
-            if meta.deactivation_slot != u64::MAX {
-                return Err(2u64 << 32);
-            }
-            meta.deactivation_slot = slot;
-            write_alt_meta(&mut accounts[0].account.data, meta)
-        }
-        // 4: CloseLookupTable
-        4 => {
-            if accounts.len() < 3 {
-                return Err(11u64 << 32);
-            }
-            if accounts[0].account.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-                return Err(23u64 << 32);
-            }
-            if !accounts[1].is_signer {
-                return Err(8u64 << 32);
-            }
-            if accounts[0].key == accounts[2].key || !accounts[0].is_writable || !accounts[2].is_writable {
-                return Err(2u64 << 32);
-            }
-            let authority_key = accounts[1].key;
-            let meta = parse_alt_meta(&accounts[0].account.data)?;
-            if meta.authority.is_none() {
-                return Err(25u64 << 32);
-            }
-            if meta.authority != Some(authority_key) {
-                return Err(26u64 << 32);
-            }
-            if meta.deactivation_slot == u64::MAX
-                || slot <= meta.deactivation_slot.saturating_add(512)
-            {
-                return Err(2u64 << 32);
-            }
-            let lamports = accounts[0].account.lamports;
-            accounts[2].account.lamports = accounts[2]
-                .account
-                .lamports
-                .checked_add(lamports)
-                .ok_or(1u64)?;
-            accounts[0].account.lamports = 0;
-            accounts[0].account.data.clear();
-            Ok(())
-        }
-        _ => Err(3u64 << 32),
-    }
 }
 
 // ============================================================================
@@ -1828,99 +1562,6 @@ mod tests {
         // Corrupt a signature byte -> must fail
         ix[48] ^= 0x01;
         assert!(verify_ed25519_precompile(&ix, &[]).is_err());
-    }
-
-    #[test]
-    fn test_address_lookup_table_lifecycle() {
-        let auth = [7u8; 32];
-        let payer = [8u8; 32];
-        let recent_slot = 42u64;
-        let (table_key, bump) = find_program_address(
-            &[&auth, &recent_slot.to_le_bytes()],
-            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-        )
-        .unwrap();
-        let rent = RentData::default();
-        let mut accs = vec![
-            mk_acc(table_key, 0, vec![], SYSTEM_PROGRAM_ID, false, true),
-            mk_acc(auth, 0, vec![], SYSTEM_PROGRAM_ID, true, false),
-            mk_acc(payer, 10_000_000, vec![], SYSTEM_PROGRAM_ID, true, true),
-        ];
-        // CreateLookupTable
-        let mut create_ix = Vec::new();
-        create_ix.extend_from_slice(&0u32.to_le_bytes());
-        create_ix.extend_from_slice(&recent_slot.to_le_bytes());
-        create_ix.push(bump);
-        let cu = execute_builtin_with_full_context(
-            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-            &mut accs,
-            &create_ix,
-            &[0u8; 32],
-            50,
-            &rent,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(cu, 750);
-        assert_eq!(accs[0].account.owner, ADDRESS_LOOKUP_TABLE_PROGRAM_ID);
-        assert_eq!(accs[0].account.data.len(), 56);
-
-        // ExtendLookupTable with 2 addresses
-        let mut ext_ix = Vec::new();
-        ext_ix.extend_from_slice(&2u32.to_le_bytes());
-        ext_ix.extend_from_slice(&2u64.to_le_bytes());
-        ext_ix.extend_from_slice(&[11u8; 32]);
-        ext_ix.extend_from_slice(&[22u8; 32]);
-        let cu = execute_builtin_with_full_context(
-            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-            &mut accs,
-            &ext_ix,
-            &[0u8; 32],
-            51,
-            &rent,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(cu, 750);
-        assert_eq!(accs[0].account.data.len(), 56 + 64);
-
-        // Deactivate & Close after cooldown
-        let cu = execute_builtin_with_full_context(
-            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-            &mut accs,
-            &3u32.to_le_bytes(),
-            &[0u8; 32],
-            52,
-            &rent,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(cu, 750);
-        // Closing at slot 100 must fail (cooldown 512 slots)
-        assert!(execute_builtin_with_full_context(
-            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-            &mut accs,
-            &4u32.to_le_bytes(),
-            &[0u8; 32],
-            100,
-            &rent,
-            &[],
-        )
-        .is_err());
-        // Closing at slot 600 must succeed and return all lamports to payer
-        let cu = execute_builtin_with_full_context(
-            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-            &mut accs,
-            &4u32.to_le_bytes(),
-            &[0u8; 32],
-            600,
-            &rent,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(cu, 750);
-        assert_eq!(accs[0].account.lamports, 0);
-        assert_eq!(accs[2].account.lamports, 10_000_000);
     }
 
     #[test]

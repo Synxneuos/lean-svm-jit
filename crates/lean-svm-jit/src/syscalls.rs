@@ -118,12 +118,17 @@ pub type CpiCallback<'a> = &'a mut dyn FnMut(
     usize,                 // next stack_height
 ) -> Result<(), u64>;
 
+/// The SlotHashes sysvar has room for 512 slots, however many it holds.
+const SLOT_HASHES_SIZE: usize = 8 + 512 * 40;
+
 /// Host state attached to `JitContext.user_data` during a single BPF program invocation.
 pub struct SyscallState<'a> {
     pub program_id: [u8; 32],
     pub stack_height: usize,
     pub clock: ClockData,
     pub rent: RentData,
+    /// The data of the SlotHashes sysvar, if the caller has set that account.
+    pub slot_hashes: Option<Vec<u8>>,
     pub logs: &'a mut Vec<String>,
     pub return_data: &'a mut ([u8; 32], Vec<u8>),
     pub caller_accounts: &'a mut [InvokeAccount],
@@ -1172,12 +1177,14 @@ unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32
             // Bincode LastRestartSlot::default() (8 bytes)
             0u64.to_le_bytes().to_vec()
         } else if id == crate::builtins::SYSVAR_SLOT_HASHES_ID {
-            // Bincode SlotHashes: count=1, entry=(slot, zero_hash) (48 bytes, matches LiteSVM default)
-            let mut b = Vec::with_capacity(48);
-            b.extend_from_slice(&1u64.to_le_bytes());
-            b.extend_from_slice(&state.clock.slot.to_le_bytes());
-            b.extend_from_slice(&[0u8; 32]);
-            b
+            // The account, if it was set. Else one entry (slot, zero_hash) in an account of full size, as on LiteSVM
+            state.slot_hashes.clone().unwrap_or_else(|| {
+                let mut b = Vec::with_capacity(SLOT_HASHES_SIZE);
+                b.extend_from_slice(&1u64.to_le_bytes());
+                b.extend_from_slice(&state.clock.slot.to_le_bytes());
+                b.resize(SLOT_HASHES_SIZE, 0);
+                b
+            })
         } else if id == crate::builtins::SYSVAR_STAKE_HISTORY_ID {
             // Bincode StakeHistory::default() (count=0, 8 bytes)
             0u64.to_le_bytes().to_vec()
